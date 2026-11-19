@@ -8,21 +8,28 @@ local region, u32, bits = ms.region, ms.u32, ms.bits
 
 -- template: parameters are plain function arguments
 local function uart_t(name, p)
-   return region(name) { count = p.count, stride = 0x1000,
-      u32 'rbr' { access = 'ro', precious = true, doc = 'read pops rx fifo' },
-      u32 'ier' {
-	 bits 'erbfi' { 0 },
-	 bits 'etbei' { 1 },
-	 bits 'mode'  { 5, 4, enum = { [0] = 'off', 'irq', 'dma' } },
+   return region {
+      name = name,
+      count = p.count,
+      stride = 0x1000,
+      u32 { name = 'rbr', access = 'ro', precious = true, doc = 'read pops rx fifo' },
+      u32 {
+	 name = 'ier',
+	 bits { name = 'erbfi', 0 },
+	 bits { name = 'etbei', 1 },
+	 bits { name = 'mode', 5, 4, enum = { [0] = 'off', 'irq', 'dma' } },
       },
-      u32 'lsr' { at = 0x14, access = 'ro',
-	 bits 'dr' { 0 },
-	 bits 'oe' { 1, precious = true },	-- clear on read: lsr is precious
+      u32 {
+	 name = 'lsr',
+	 at = 0x14,
+	 access = 'ro',
+	 bits { name = 'dr', 0 },
+	 bits { name = 'oe', 1, precious = true },	-- clear on read: lsr is precious
       },
    }
 end
 
-local spec = region 'soc' { uart_t('uart', { count = 2 }) }
+local spec = region { name = 'soc', uart_t('uart', { count = 2 }) }
 
 local be
 if arg[1] then

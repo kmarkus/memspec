@@ -2,7 +2,8 @@
 --
 -- memspec: declarative memory region DSL (Lua 5.3+)
 --
--- spec:    region / u8..u64 / s8..s64 / f32 / f64 / str / bytes / bits
+-- spec:    region / u8..u64 / s8..s64 / f32 / f64 / str / bytes / bits /
+--          switch / tlv, each taking one table: ms.u32{ name = "x", ... }
 -- object:  ms.new(spec, backend [, base]) -> indexable, writable object
 -- backend: :read(off, width) / :write(off, width, val), values in the
 --          byte order of backend.endian (default: host)
@@ -79,8 +80,7 @@ local VCHECK = {
    stop = { int_or_list, 'an integer or a list of integers' },
    on = { function(v) return type(v) == 'string' or type(v) == 'function' end,
 	  'a path or a function' },
-   default = { function(v) return type(v) == 'table' or type(v) == 'function' end,
-	       'a node' },
+   default = { is('table'), 'a node' },
    expect = { function(v) return set('number', 'string', 'function')[type(v)] end,
 	      'a number, string or function' },
 }
@@ -127,6 +127,13 @@ local function parse_path(path)
    return keys
 end
 
+-- constructors take one table, the node name is t.name
+local function nameof(t)
+   if type(t) ~= 'table' then error("expected a table with a name", 3) end
+   if t.name == nil then error("missing name", 3) end
+   return t.name
+end
+
 local function check_name(name)
    if type(name) ~= 'string' or not name:match('^[%a_][%w_]*$') then
       error(fmt("invalid field name '%s'", tostring(name)), 4)
@@ -147,6 +154,7 @@ local function init(kind, attrs, typ, name, t, maxpos)
    for k, v in pairs(t) do
       if type(k) == 'number' then
 	 npos = npos + 1
+      elseif k == 'name' then	-- taken by nameof()
       elseif not ATTRS[attrs][k] then
 	 error(fmt("%s: unknown attribute '%s'", name, tostring(k)), 3)
       else
@@ -178,9 +186,7 @@ local function init(kind, attrs, typ, name, t, maxpos)
    return n
 end
 
--- `ms.u16 "x"` without a table is a curried function: finish it
 local function node(c)
-   if type(c) == 'function' then c = c({}) end
    if type(c) ~= 'table' or not c._kind then
       error("not a memspec node: " .. tostring(c), 3)
    end
@@ -252,241 +258,234 @@ local function switch_bind(r, sw)
    return s, cases
 end
 
-function M.region(name)
-   return function(t)
-      local n = init('region', 'region', 'region', name, t)
-      n.fields, n.byname = {}, {}
-      local pos = 0
-      for _, c in ipairs(t) do
-	 c = node(c)
-	 if c._kind == 'bits' then
-	    error(fmt("%s.%s: bits must be inside a register", name, c.name), 2)
-	 end
-	 if n.byname[c.name] then
-	    error(fmt("%s: duplicate field '%s'", name, c.name), 2)
-	 end
-	 if c._varlen then
-	    error(fmt("%s.%s: needs a length outside of a tlv", name, c.name), 2)
-	 end
-	 if n._dyn then
-	    error(fmt("%s.%s: follows '%s' whose size is only known at runtime", name, c.name, n._dyn), 2)
-	 end
-	 if c._dyn then n._dyn = c.name end
-	 local off = c.at or pos
-	 if off < pos then
-	    error(fmt("%s.%s: at=0x%x overlaps previous field (next free 0x%x)",
-		      name, c.name, off, pos), 2)
-	 end
-	 if c._hasexpect then n._hasexpect = true end
-	 local e = { spec = c, off = off }
-	 if c._kind == 'switch' then
-	    local ok, err = pcall(function() e.sel, e.cases = switch_bind(n, c) end)
-	    if not ok then error(fmt("%s.%s: %s", name, c.name, err), 2) end
-	 elseif c._kind == 'tlv' and type(c.size) == 'string' then
-	    local ok, err = pcall(bind_path, n, c.size, 'size')
-	    if not ok then error(fmt("%s.%s: %s", name, c.name, err), 2) end
-	 end
-	 n.fields[#n.fields + 1] = e
-	 n.byname[c.name] = e
-	 pos = off + c.span
+function M.region(t)
+   local name = nameof(t)
+   local n = init('region', 'region', 'region', name, t)
+   n.fields, n.byname = {}, {}
+   local pos = 0
+   for _, c in ipairs(t) do
+      c = node(c)
+      if c._kind == 'bits' then
+	 error(fmt("%s.%s: bits must be inside a register", name, c.name), 2)
       end
-      if #n.fields == 0 and not n.size then
-	 error(fmt("%s: empty region without size", name), 2)
+      if n.byname[c.name] then
+	 error(fmt("%s: duplicate field '%s'", name, c.name), 2)
       end
-      if n.size and n.size < pos then
-	 error(fmt("%s: size 0x%x < content 0x%x", name, n.size, pos), 2)
+      if c._varlen then
+	 error(fmt("%s.%s: needs a length outside of a tlv", name, c.name), 2)
       end
-      n.size = n.size or pos
-      finish_count(n)
-      return n
+      if n._dyn then
+	 error(fmt("%s.%s: follows '%s' whose size is only known at runtime", name, c.name, n._dyn), 2)
+      end
+      if c._dyn then n._dyn = c.name end
+      local off = c.at or pos
+      if off < pos then
+	 error(fmt("%s.%s: at=0x%x overlaps previous field (next free 0x%x)",
+		   name, c.name, off, pos), 2)
+      end
+      if c._hasexpect then n._hasexpect = true end
+      local e = { spec = c, off = off }
+      if c._kind == 'switch' then
+	 local ok, err = pcall(function() e.sel, e.cases = switch_bind(n, c) end)
+	 if not ok then error(fmt("%s.%s: %s", name, c.name, err), 2) end
+      elseif c._kind == 'tlv' and type(c.size) == 'string' then
+	 local ok, err = pcall(bind_path, n, c.size, 'size')
+	 if not ok then error(fmt("%s.%s: %s", name, c.name, err), 2) end
+      end
+      n.fields[#n.fields + 1] = e
+      n.byname[c.name] = e
+      pos = off + c.span
    end
+   if #n.fields == 0 and not n.size then
+      error(fmt("%s: empty region without size", name), 2)
+   end
+   if n.size and n.size < pos then
+      error(fmt("%s: size 0x%x < content 0x%x", name, n.size, pos), 2)
+   end
+   n.size = n.size or pos
+   finish_count(n)
+   return n
 end
 
 local function unit(typ)
    local ti = TYPES[typ]
-   return function(name)
-      return function(t)
-	 local n = init('unit', 'unit', typ, name, t)
-	 n.width, n.size, n.signed, n.float = ti.w, ti.w, ti.signed, ti.float
-	 n.bits, n.byname = {}, {}
-	 local used = 0
-	 for _, c in ipairs(t) do
-	    c = node(c)
-	    if c._kind ~= 'bits' then
-	       error(fmt("%s: only bits allowed inside a register", name), 2)
-	    end
-	    if ti.float then error(fmt("%s: bits on a float", name), 2) end
-	    if c.hi >= ti.w * 8 then
-	       error(fmt("%s.%s: bit %d beyond %s", name, c.name, c.hi, typ), 2)
-	    end
-	    if n.byname[c.name] then
-	       error(fmt("%s: duplicate field '%s'", name, c.name), 2)
-	    end
-	    local m = mask(c.nbits) << c.lo
-	    if used & m ~= 0 then
-	       error(fmt("%s.%s: overlaps another bitfield", name, c.name), 2)
-	    end
-	    used = used | m
-	    n.bits[#n.bits + 1] = c
-	    n.byname[c.name] = c
-	    if c.precious then n._bprecious = true end
-	    if c.expect ~= nil then
-	       if c.access == 'wo' then
-		  error(fmt("%s.%s: expect on a write-only field", name, c.name), 2)
-	       end
-	       n._hasexpect = true
-	    end
+   return function(t)
+      local name = nameof(t)
+      local n = init('unit', 'unit', typ, name, t)
+      n.width, n.size, n.signed, n.float = ti.w, ti.w, ti.signed, ti.float
+      n.bits, n.byname = {}, {}
+      local used = 0
+      for _, c in ipairs(t) do
+	 c = node(c)
+	 if c._kind ~= 'bits' then
+	    error(fmt("%s: only bits allowed inside a register", name), 2)
 	 end
-	 if n.expect ~= nil then n._hasexpect = true end
-	 -- write-1-to-clear bits, written as 0 unless written explicitly
-	 n._w1c = 0
-	 for _, c in ipairs(n.bits) do
-	    if c.w1c then n._w1c = n._w1c | (mask(c.nbits) << c.lo) end
+	 if ti.float then error(fmt("%s: bits on a float", name), 2) end
+	 if c.hi >= ti.w * 8 then
+	    error(fmt("%s.%s: bit %d beyond %s", name, c.name, c.hi, typ), 2)
 	 end
-	 if n.w1c then n._w1c = mask(ti.w * 8) end
-	 if n._hasexpect and (n.precious or n._bprecious or n.access == 'wo') then
-	    error(fmt("%s: expect on a precious or write-only register", name), 2)
+	 if n.byname[c.name] then
+	    error(fmt("%s: duplicate field '%s'", name, c.name), 2)
 	 end
-	 finish_count(n)
-	 return n
+	 local m = mask(c.nbits) << c.lo
+	 if used & m ~= 0 then
+	    error(fmt("%s.%s: overlaps another bitfield", name, c.name), 2)
+	 end
+	 used = used | m
+	 n.bits[#n.bits + 1] = c
+	 n.byname[c.name] = c
+	 if c.precious then n._bprecious = true end
+	 if c.expect ~= nil then
+	    if c.access == 'wo' then
+	       error(fmt("%s.%s: expect on a write-only field", name, c.name), 2)
+	    end
+	    n._hasexpect = true
+	 end
       end
+      if n.expect ~= nil then n._hasexpect = true end
+      -- write-1-to-clear bits, written as 0 unless written explicitly
+      n._w1c = 0
+      for _, c in ipairs(n.bits) do
+	 if c.w1c then n._w1c = n._w1c | (mask(c.nbits) << c.lo) end
+      end
+      if n.w1c then n._w1c = mask(ti.w * 8) end
+      if n._hasexpect and (n.precious or n._bprecious or n.access == 'wo') then
+	 error(fmt("%s: expect on a precious or write-only register", name), 2)
+      end
+      finish_count(n)
+      return n
    end
 end
 
 for typ in pairs(TYPES) do M[typ] = unit(typ) end
 
 local function bytes(typ)
-   return function(name)
-      return function(t)
-	 local n = init('unit', 'bytes', typ, name, t, 1)
-	 local len = t[1]
-	 if len == nil then	-- length taken from the record, tlv only
-	    n._varlen, len = true, 0
-	    if n.count then error(fmt("%s: count needs a length", name), 2) end
-	 elseif math.type(len) ~= 'integer' or len < 1 then
-	    error(fmt("%s: expected {length}", name), 2)
-	 end
-	 n.width, n.size = 1, len
-	 if n.expect ~= nil then
-	    if n.precious or n.access == 'wo' then
-	       error(fmt("%s: expect on a precious or write-only field", name), 2)
-	    end
-	    n._hasexpect = true
-	 end
-	 finish_count(n)
-	 return n
+   return function(t)
+      local name = nameof(t)
+      local n = init('unit', 'bytes', typ, name, t, 1)
+      local len = t[1]
+      if len == nil then	-- length taken from the record, tlv only
+	 n._varlen, len = true, 0
+	 if n.count then error(fmt("%s: count needs a length", name), 2) end
+      elseif math.type(len) ~= 'integer' or len < 1 then
+	 error(fmt("%s: expected {length}", name), 2)
       end
+      n.width, n.size = 1, len
+      if n.expect ~= nil then
+	 if n.precious or n.access == 'wo' then
+	    error(fmt("%s: expect on a precious or write-only field", name), 2)
+	 end
+	 n._hasexpect = true
+      end
+      finish_count(n)
+      return n
    end
 end
 
 M.str = bytes('str')	-- NUL padded string
 M.bytes = bytes('bytes')	-- raw byte string
 
--- bits "x" {lo [, hi]}, either order
-function M.bits(name)
-   return function(t)
-      local n = init('bits', 'bits', 'bits', name, t, 2)
-      local a, b = t[1], t[2] or t[1]
-      if math.type(a) ~= 'integer' or math.type(b) ~= 'integer' or a < 0 or b < 0 then
-	 error(fmt("%s: expected {lo [, hi]}", name), 2)
-      end
-      n.lo, n.hi = math.min(a, b), math.max(a, b)
-      n.nbits = n.hi - n.lo + 1
-      return n
+-- bits{ name = "x", lo [, hi] }, either order
+function M.bits(t)
+   local name = nameof(t)
+   local n = init('bits', 'bits', 'bits', name, t, 2)
+   local a, b = t[1], t[2] or t[1]
+   if math.type(a) ~= 'integer' or math.type(b) ~= 'integer' or a < 0 or b < 0 then
+      error(fmt("%s: expected {lo [, hi]}", name), 2)
    end
+   n.lo, n.hi = math.min(a, b), math.max(a, b)
+   n.nbits = n.hi - n.lo + 1
+   return n
 end
 
--- switch "x" { on = "sibling" | function(parent), [key] = node, ..., default = node }
-function M.switch(name)
-   return function(t)
-      if type(t) ~= 'table' then error(fmt("%s: expected attribute table", tostring(name)), 2) end
-      local a, cases = {}, {}
-      for k, v in pairs(t) do
-	 if type(k) == 'string' and ATTRS.switch[k] then
-	    a[k] = v
-	 elseif type(v) == 'table' and v._kind or type(v) == 'function' then
-	    if type(k) ~= 'string' and math.type(k) ~= 'integer' then
-	       error(fmt("%s: case keys must be integers or strings", tostring(name)), 2)
-	    end
-	    cases[k] = v
-	 else
-	    error(fmt("%s: unknown attribute '%s'", tostring(name), tostring(k)), 2)
+-- switch{ name = "x", on = "sibling" | function(parent), [key] = node, ...,
+--         default = node }
+function M.switch(t)
+   local name = nameof(t)
+   local a, cases = {}, {}
+   for k, v in pairs(t) do
+      if k == 'name' or type(k) == 'string' and ATTRS.switch[k] then
+	 a[k] = v
+      elseif type(v) == 'table' and v._kind then
+	 if type(k) ~= 'string' and math.type(k) ~= 'integer' then
+	    error(fmt("%s: case keys must be integers or strings", tostring(name)), 2)
 	 end
-      end
-      local n = init('switch', 'switch', 'switch', name, a, 0)
-      if n.on == nil then error(fmt("%s: missing 'on'", name), 2) end
-      n.cases, n.order, n._hasexpect = {}, {}, true
-      local size, names = 0, {}
-      local function add(k, v)
-	 v = node(v)
-	 if v._kind == 'bits' then error(fmt("%s: bits must be inside a register", name), 3) end
-	 if names[v.name] then error(fmt("%s: duplicate variant name '%s'", name, v.name), 3) end
-	 if v._varlen or v._dyn then error(fmt("%s.%s: variant without fixed size", name, v.name), 3) end
-	 names[v.name] = true
-	 size = math.max(size, v.span)
-	 return v
-      end
-      for k, v in pairs(cases) do n.cases[k] = add(k, v); n.order[#n.order + 1] = k end
-      table.sort(n.order, function(k1, k2)
-	 local n1, n2 = type(k1) == 'number', type(k2) == 'number'
-	 if n1 ~= n2 then return n1 end
-	 return k1 < k2
-      end)
-      if n.default then n.default = add('default', n.default) end
-      if #n.order == 0 and not n.default then error(fmt("%s: no cases", name), 2) end
-      if n.size and n.size < size then
-	 error(fmt("%s: size 0x%x < largest variant 0x%x", name, n.size, size), 2)
-      end
-      n.size = n.size or size
-      n.span = n.size
-      return n
-   end
-end
-
--- tlv "x" { tag = "u8", len = "u8", size = n | "path" | function(parent),
---           [tag] = node, ..., stop = tag | { tags } }
-function M.tlv(name)
-   return function(t)
-      if type(t) ~= 'table' then error(fmt("%s: expected attribute table", tostring(name)), 2) end
-      local a, cases = {}, {}
-      for k, v in pairs(t) do
-	 if type(k) == 'string' and ATTRS.tlv[k] then
-	    a[k] = v
-	 elseif math.type(k) == 'integer' then
-	    cases[k] = v
-	 else
-	    error(fmt("%s: unknown attribute '%s'", tostring(name), tostring(k)), 2)
-	 end
-      end
-      local n = init('tlv', 'tlv', 'tlv', name, a, 0)
-      for _, k in ipairs({ 'tag', 'len', 'size' }) do
-	 if n[k] == nil then error(fmt("%s: missing '%s'", name, k), 2) end
-      end
-      n.cases, n.order, n.tags = {}, {}, {}
-      for k, v in pairs(cases) do
-	 if k < 0 or k > mask(TLVW[n.tag] * 8) then
-	    error(fmt("%s: tag 0x%x does not fit %s", name, k, n.tag), 2)
-	 end
-	 v = node(v)
-	 if v._kind == 'bits' or v._kind == 'switch' or v._kind == 'tlv' or v._dyn then
-	    error(fmt("%s.%s: records must be registers, strings or regions", name, v.name), 2)
-	 end
-	 if v._hasexpect then error(fmt("%s.%s: expect inside a tlv", name, v.name), 2) end
-	 if n.tags[v.name] then error(fmt("%s: duplicate record name '%s'", name, v.name), 2) end
-	 n.cases[k], n.tags[v.name] = v, k
-	 n.order[#n.order + 1] = k
-      end
-      table.sort(n.order)
-      if type(n.stop) == 'number' then n.stop = { n.stop } end
-      n._stop = {}
-      for _, x in ipairs(n.stop or {}) do n._stop[x] = true end
-      if math.type(n.size) == 'integer' then
-	 n.span = n.size
+	 cases[k] = v
       else
-	 n._dyn, n.span = name, 0
+	 error(fmt("%s: unknown attribute '%s'", tostring(name), tostring(k)), 2)
       end
-      return n
    end
+   local n = init('switch', 'switch', 'switch', name, a, 0)
+   if n.on == nil then error(fmt("%s: missing 'on'", name), 2) end
+   n.cases, n.order, n._hasexpect = {}, {}, true
+   local size, names = 0, {}
+   local function add(k, v)
+      v = node(v)
+      if v._kind == 'bits' then error(fmt("%s: bits must be inside a register", name), 3) end
+      if names[v.name] then error(fmt("%s: duplicate variant name '%s'", name, v.name), 3) end
+      if v._varlen or v._dyn then error(fmt("%s.%s: variant without fixed size", name, v.name), 3) end
+      names[v.name] = true
+      size = math.max(size, v.span)
+      return v
+   end
+   for k, v in pairs(cases) do n.cases[k] = add(k, v); n.order[#n.order + 1] = k end
+   table.sort(n.order, function(k1, k2)
+      local n1, n2 = type(k1) == 'number', type(k2) == 'number'
+      if n1 ~= n2 then return n1 end
+      return k1 < k2
+   end)
+   if n.default then n.default = add('default', n.default) end
+   if #n.order == 0 and not n.default then error(fmt("%s: no cases", name), 2) end
+   if n.size and n.size < size then
+      error(fmt("%s: size 0x%x < largest variant 0x%x", name, n.size, size), 2)
+   end
+   n.size = n.size or size
+   n.span = n.size
+   return n
+end
+
+-- tlv{ name = "x", tag = "u8", len = "u8", size = n | "path" | function(parent),
+--      [tag] = node, ..., stop = tag | { tags } }
+function M.tlv(t)
+   local name = nameof(t)
+   local a, cases = {}, {}
+   for k, v in pairs(t) do
+      if k == 'name' or type(k) == 'string' and ATTRS.tlv[k] then
+	 a[k] = v
+      elseif math.type(k) == 'integer' then
+	 cases[k] = v
+      else
+	 error(fmt("%s: unknown attribute '%s'", tostring(name), tostring(k)), 2)
+      end
+   end
+   local n = init('tlv', 'tlv', 'tlv', name, a, 0)
+   for _, k in ipairs({ 'tag', 'len', 'size' }) do
+      if n[k] == nil then error(fmt("%s: missing '%s'", name, k), 2) end
+   end
+   n.cases, n.order, n.tags = {}, {}, {}
+   for k, v in pairs(cases) do
+      if k < 0 or k > mask(TLVW[n.tag] * 8) then
+	 error(fmt("%s: tag 0x%x does not fit %s", name, k, n.tag), 2)
+      end
+      v = node(v)
+      if v._kind == 'bits' or v._kind == 'switch' or v._kind == 'tlv' or v._dyn then
+	 error(fmt("%s.%s: records must be registers, strings or regions", name, v.name), 2)
+      end
+      if v._hasexpect then error(fmt("%s.%s: expect inside a tlv", name, v.name), 2) end
+      if n.tags[v.name] then error(fmt("%s: duplicate record name '%s'", name, v.name), 2) end
+      n.cases[k], n.tags[v.name] = v, k
+      n.order[#n.order + 1] = k
+   end
+   table.sort(n.order)
+   if type(n.stop) == 'number' then n.stop = { n.stop } end
+   n._stop = {}
+   for _, x in ipairs(n.stop or {}) do n._stop[x] = true end
+   if math.type(n.size) == 'integer' then
+      n.span = n.size
+   else
+      n._dyn, n.span = name, 0
+   end
+   return n
 end
 
 --

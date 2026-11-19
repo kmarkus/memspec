@@ -9,16 +9,22 @@ local function mac(s)
    return (s:gsub('.', function(c) return ('%02x:'):format(c:byte()) end):sub(1, -2))
 end
 
-local spec = ms.region 'eeprom' { endian = 'be',
-   str 'magic' { 8, expect = 'TlvInfo' },
-   ms.u8 'version',
-   ms.u16 'total',                       -- bytes of records that follow
-   ms.tlv 'tlvs' { tag = 'u8', len = 'u8', size = 'total',
-      [0x21] = str 'product',            -- no length: taken from the record
-      [0x23] = str 'serial',
-      [0x24] = bytes 'mac' { 6, decode = mac },
-      [0x2a] = ms.u16 'num_macs',
-      [0xfe] = ms.u32 'crc',
+local spec = ms.region {
+   name = 'eeprom',
+   endian = 'be',
+   str { name = 'magic', 8, expect = 'TlvInfo' },
+   ms.u8 { name = 'version' },
+   ms.u16 { name = 'total' },                   -- bytes of records that follow
+   ms.tlv {
+      name = 'tlvs',
+      tag = 'u8',
+      len = 'u8',
+      size = 'total',
+      [0x21] = str { name = 'product' },        -- no length: taken from the record
+      [0x23] = str { name = 'serial' },
+      [0x24] = bytes { name = 'mac', 6, decode = mac },
+      [0x2a] = ms.u16 { name = 'num_macs' },
+      [0xfe] = ms.u32 { name = 'crc' },
    },
 }
 

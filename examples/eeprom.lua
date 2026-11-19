@@ -8,14 +8,22 @@ local function mac(s)
    return (s:gsub('.', function(c) return ('%02x:'):format(c:byte()) end):sub(1, -2))
 end
 
-local spec = ms.region 'board_info' { endian = 'be',
-   ms.str 'magic' { 4, expect = 'BRD1' },
-   ms.u16 'version',
-   ms.switch 'data' { on = 'version',
-      [1] = ms.region 'v1' { ms.str 'serial' { 8 } },
-      [2] = ms.region 'v2' { ms.str 'serial' { 16 }, ms.bytes 'mac' { 6, decode = mac } },
+local spec = ms.region {
+   name = 'board_info',
+   endian = 'be',
+   ms.str { name = 'magic', 4, expect = 'BRD1' },
+   ms.u16 { name = 'version' },
+   ms.switch {
+      name = 'data',
+      on = 'version',
+      [1] = ms.region { name = 'v1', ms.str { name = 'serial', 8 } },
+      [2] = ms.region {
+	 name = 'v2',
+	 ms.str { name = 'serial', 16 },
+	 ms.bytes { name = 'mac', 6, decode = mac },
+      },
    },
-   ms.u32 'crc',
+   ms.u32 { name = 'crc' },
 }
 
 local img

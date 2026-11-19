@@ -56,23 +56,34 @@ local region, u32, bits = ms.region, ms.u32, ms.bits
 
 -- a template is a plain Lua function
 local function uart(name, p)
-   return region(name) { at = p.at, count = p.count, stride = 0x1000,
-      u32 "rbr" { access = "ro", precious = true },   -- read pops the rx fifo
-      u32 "ier" {
-         bits "rx"   { 0 },
-         bits "mode" { 5, 4, enum = { [0] = "off", "irq", "dma" } },
+   return region {
+      name = name,
+      at = p.at,
+      count = p.count,
+      stride = 0x1000,
+      u32 { name = "rbr", access = "ro", precious = true },  -- read pops fifo
+      u32 {
+         name = "ier",
+         bits { name = "rx", 0 },
+         bits { name = "mode", 5, 4, enum = { [0] = "off", "irq", "dma" } },
       },
-      u32 "lsr" { at = 0x14, access = "ro",
-         bits "dr" { 0 },
-         bits "oe" { 1, precious = true },            -- cleared by reading
+      u32 {
+         name = "lsr",
+         at = 0x14,
+         access = "ro",
+         bits { name = "dr", 0 },
+         bits { name = "oe", 1, precious = true },  -- cleared by reading
       },
    }
 end
 
-local spec = region "soc" {
-   u32 "chipid" { access = "ro",
-      bits "part" { 12, 27, expect = 0xb978 },        -- anchor
-      bits "rev"  { 28, 31 },
+local spec = region {
+   name = "soc",
+   u32 {
+      name = "chipid",
+      access = "ro",
+      bits { name = "part", 12, 27, expect = 0xb978 },  -- anchor
+      bits { name = "rev", 28, 31 },
    },
    uart("uart", { at = 0x1000, count = 2 }),
 }
@@ -92,9 +103,9 @@ Index the object to read and assign to write:
 ```lua
 > soc.uart[1].ier.mode
 dma
-> soc.uart[1].ier.mode = "irq"                  -- read-modify-write
-> soc.uart[0].ier = { rx = 1, mode = "dma" }    -- one write
-> soc.uart[1].ier()                             -- raw value
+> soc.uart[1].ier.mode = "irq"                -- read-modify-write
+> soc.uart[0].ier = { rx = 1, mode = "dma" }  -- one write
+> soc.uart[1].ier()                           -- raw value
 17
 ```
 
@@ -148,15 +159,19 @@ More in [examples/](examples/): `regs.lua` (registers), `eeprom.lua` and
 
 ## Spec
 
-A spec is a tree of nodes. Every constructor takes a name, then a table of
-child nodes and attributes:
+A spec is a tree of nodes. Every constructor takes one table with the `name`,
+attributes, positional values and child nodes:
 
 ```lua
-ms.u32 "ctrl" { access = "rw", bits "en" { 0 } }
+ms.u32 {
+   name = "ctrl",
+   access = "rw",
+   ms.bits { name = "en", 0 },
+   ms.bits { name = "div", 15, 8 },
+}
 ```
 
-A node without attributes can omit the table: `ms.u16 "version"`. Field names
-must be Lua identifiers and must not clash with a [method](#methods).
+Names must be Lua identifiers and must not clash with a [method](#methods).
 
 ### `region`
 
@@ -164,12 +179,13 @@ A container. It is never read as a whole. Children are laid out one after the
 other unless `at` gives an explicit offset; gaps become padding.
 
 ```lua
-local r = region "r" {
-   u8  "a",                  -- 0x00
-   u32 "b" { at = 0x10 },    -- 0x10
-   u16 "c",                  -- 0x14
+local r = region {
+   name = "r",
+   u8 { name = "a" },              -- 0x00
+   u32 { name = "b", at = 0x10 },  -- 0x10
+   u16 { name = "c" },             -- 0x14
 }
-r.size                       --> 0x16
+r.size                             --> 0x16
 ```
 
 - `at`: offset in the parent region, must not overlap the previous field
@@ -189,22 +205,23 @@ width.
 | `f32`, `f64`              | 4, 8  | `float`, `double`        |
 
 ```lua
-ms.s16 "temp"                 -- 0xfff6 reads as -10
-ms.f32 "gain"
+ms.s16 { name = "temp" }  -- 0xfff6 reads as -10
+ms.f32 { name = "gain" }
 ```
 
 `u64` values above `2^63` read as negative Lua integers.
 
 ### `bits`
 
-A bitfield inside a register: `bits "name" { lo [, hi] }`, in either order, so
-`{ 15, 8 }` can be copied from a datasheet `[15:8]`.
+A bitfield inside a register: `bits { name = "x", lo [, hi] }`, in either
+order, so `15, 8` can be copied from a datasheet `[15:8]`.
 
 ```lua
-u32 "ctrl" {
-   bits "en"  { 0 },
-   bits "div" { 15, 8 },
-   bits "id"  { 16, 23, access = "ro" },
+u32 {
+   name = "ctrl",
+   bits { name = "en", 0 },
+   bits { name = "div", 15, 8 },
+   bits { name = "id", 16, 23, access = "ro" },
 }
 ```
 
@@ -216,8 +233,8 @@ bits not covered by any field are preserved on writes.
 Byte strings of fixed length, read and written byte by byte:
 
 ```lua
-ms.str   "serial" { 16 },          -- NUL padded: reads "SN-42"
-ms.bytes "mac"    { 6 },           -- raw: "\0\17\34\51\68\85"
+ms.str { name = "serial", 16 },  -- NUL padded: reads "SN-42"
+ms.bytes { name = "mac", 6 },    -- raw: "\0\17\34\51\68\85"
 ```
 
 Writes pad with NUL, longer strings are an error.
@@ -228,8 +245,8 @@ Writes pad with NUL, longer strings are an error.
 between elements and defaults to the element size:
 
 ```lua
-u32 "irq_mask" { count = 4 }                     -- 0x0, 0x4, 0x8, 0xc
-region "dma" { count = 8, stride = 0x40, ... }
+u32 { name = "irq_mask", count = 4 }  -- 0x0, 0x4, 0x8, 0xc
+region { name = "dma", count = 8, stride = 0x40, ... }
 ```
 
 ```lua
@@ -245,20 +262,28 @@ Variant layouts, selected by the value of an earlier field, e.g. an EEPROM
 format version:
 
 ```lua
-region "board" { endian = "be",
-   ms.str "magic" { 4, expect = "BRD1" },
-   ms.u16 "version",
-   ms.switch "data" { on = "version",
-      [1] = region "v1" { ms.str "serial" { 8 } },
-      [2] = region "v2" { ms.str "serial" { 16 }, ms.bytes "mac" { 6 } },
-      default = ms.bytes "raw" { 22 },
+region {
+   name = "board",
+   endian = "be",
+   ms.str { name = "magic", 4, expect = "BRD1" },
+   ms.u16 { name = "version" },
+   ms.switch {
+      name = "data",
+      on = "version",
+      [1] = region { name = "v1", ms.str { name = "serial", 8 } },
+      [2] = region {
+         name = "v2",
+         ms.str { name = "serial", 16 },
+         ms.bytes { name = "mac", 6 },
+      },
+      default = ms.bytes { name = "raw", 22 },
    },
-   ms.u32 "crc",
+   ms.u32 { name = "crc" },
 }
 ```
 
 ```lua
-> o.data.serial          -- reads version, then the v1 or v2 serial
+> o.data.serial  -- reads version, then the v1 or v2 serial
 SN-42
 > o:tolua()
 { magic = "BRD1", version = 2, data = { serial = "SN-42", mac = ... }, crc = ... }
@@ -280,16 +305,22 @@ length and the value. Records can be missing, in any order or repeated, so
 their offsets are found by scanning. Used e.g. by ONIE TlvInfo EEPROMs:
 
 ```lua
-region "eeprom" { endian = "be",
-   str "magic" { 8, expect = "TlvInfo" },
-   u8  "version",
-   u16 "total",                          -- bytes of records that follow
-   ms.tlv "tlvs" { tag = "u8", len = "u8", size = "total",
-      [0x21] = str "product",            -- no length: taken from the record
-      [0x23] = str "serial",
-      [0x24] = bytes "mac" { 6 },
-      [0x2a] = u16 "num_macs",
-      [0xfe] = u32 "crc",
+region {
+   name = "eeprom",
+   endian = "be",
+   str { name = "magic", 8, expect = "TlvInfo" },
+   u8 { name = "version" },
+   u16 { name = "total" },                -- bytes of records that follow
+   ms.tlv {
+      name = "tlvs",
+      tag = "u8",
+      len = "u8",
+      size = "total",
+      [0x21] = str { name = "product" },  -- no length: taken from the record
+      [0x23] = str { name = "serial" },
+      [0x24] = bytes { name = "mac", 6 },
+      [0x2a] = u16 { name = "num_macs" },
+      [0xfe] = u32 { name = "crc" },
    },
 }
 ```
@@ -346,8 +377,8 @@ errors.
 ### `access`
 
 ```lua
-u32 "status" { access = "ro" }    -- writes are an error
-u32 "txdata" { access = "wo" }    -- never read
+u32 { name = "status", access = "ro" }  -- writes are an error
+u32 { name = "txdata", access = "wo" }  -- never read
 ```
 
 - writing a `ro` register or bitfield is an error, so is reading a `wo` one
@@ -360,8 +391,12 @@ For registers where reading has a side effect: clear on read, popping a FIFO.
 The name follows Linux `regmap`.
 
 ```lua
-u32 "rbr" { access = "ro", precious = true }
-u32 "lsr" { bits "dr" { 0 }, bits "oe" { 1, precious = true } }
+u32 { name = "rbr", access = "ro", precious = true }
+u32 {
+   name = "lsr",
+   bits { name = "dr", 0 },
+   bits { name = "oe", 1, precious = true },
+}
 ```
 
 - a `precious` bitfield makes its whole register `precious`
@@ -378,15 +413,16 @@ other fields would write pending 1s back and clear them, so `w1c` bits are
 written as 0 unless they are written explicitly:
 
 ```lua
-u32 "irq" {
-   bits "en"   { 0 },
-   bits "pend" { 4, w1c = true },
+u32 {
+   name = "irq",
+   bits { name = "en", 0 },
+   bits { name = "pend", 4, w1c = true },
 }
 ```
 
 ```lua
-> o.irq.en = 1        -- pend stays pending
-> o.irq.pend = 1      -- clears pend
+> o.irq.en = 1    -- pend stays pending
+> o.irq.pend = 1  -- clears pend
 ```
 
 `w1c = true` on a register makes all its bits `w1c`. Raw writes and
@@ -400,7 +436,12 @@ read of a register is cached, and later field reads use the cache until
 `refresh()`. Writes update the cache.
 
 ```lua
-u32 "cfg" { volatile = false, bits "en" { 0 }, bits "div" { 8, 15 } }
+u32 {
+   name = "cfg",
+   volatile = false,
+   bits { name = "en", 0 },
+   bits { name = "div", 8, 15 },
+}
 ```
 
 ### `endian`
@@ -411,9 +452,11 @@ the backend's. `native`, the default, never swaps, which fits registers. Data
 with a fixed layout, such as an EEPROM, should give `le` or `be`:
 
 ```lua
-region "board" { endian = "be",
-   ms.u16 "version",
-   ms.f32 "gain" { endian = "le" },
+region {
+   name = "board",
+   endian = "be",
+   ms.u16 { name = "version" },
+   ms.f32 { name = "gain", endian = "le" },
 }
 ```
 
@@ -425,9 +468,9 @@ An anchor: a value that must be found at this place, such as a SoC id or an
 EEPROM magic. `ms.new` checks all anchors and fails on a mismatch.
 
 ```lua
-bits "part" { 12, 27, expect = 0xb978 }
-ms.str "magic" { 4, expect = "BRD1" }
-ms.u16 "version" { expect = function(v) return v >= 2 end }
+bits { name = "part", 12, 27, expect = 0xb978 }
+ms.str { name = "magic", 4, expect = "BRD1" }
+ms.u16 { name = "version", expect = function(v) return v >= 2 end }
 ```
 
 - a literal matches the decoded value (`enum` name, string) or the raw value
@@ -438,8 +481,10 @@ ms.u16 "version" { expect = function(v) return v >= 2 end }
 ### `enum`, `decode`, `encode`
 
 ```lua
-bits "mode" { 5, 4, enum = { [0] = "off", "irq", "dma" } }
-ms.u16 "mv" { decode = function(v) return v / 1000 end,
+bits { name = "mode", 5, 4, enum = { [0] = "off", "irq", "dma" } }
+ms.u16 {
+   name = "mv",
+   decode = function(v) return v / 1000 end,
               encode = function(v) return math.floor(v * 1000 + 0.5) end }
 ```
 
