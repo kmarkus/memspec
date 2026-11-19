@@ -38,6 +38,8 @@ local ATTRS = {
    bytes = set('at', 'count', 'stride', 'decode', 'encode', 'expect',
 	       table.unpack(COMMON)),
    bits = set('enum', 'decode', 'encode', 'expect', 'w1c', table.unpack(COMMON)),
+   switch = set('at', 'size', 'on', 'default', 'volatile', 'endian',
+		table.unpack(COMMON)),
 }
 
 -- attribute value checks
@@ -59,6 +61,10 @@ local VCHECK = {
    decode = { is('function'), 'a function' },
    encode = { is('function'), 'a function' },
    w1c = { is('boolean'), 'a boolean' },
+   on = { function(v) return type(v) == 'string' or type(v) == 'function' end,
+	  'a path or a function' },
+   default = { function(v) return type(v) == 'table' or type(v) == 'function' end,
+	       'a node' },
    expect = { function(v) return set('number', 'string', 'function')[type(v)] end,
 	      'a number, string or function' },
 }
@@ -80,6 +86,24 @@ end
 --
 -- spec construction
 --
+
+-- "a.b[2].c" -> { 'a', 'b', 2, 'c' }, or nil, error position
+local function parse_path(path)
+   local keys, pos = {}, 1
+   while pos <= #path do
+      local name, np = path:match('^%.?([%a_][%w_]*)()', pos)
+      if name then
+	 keys[#keys + 1] = name
+      else
+	 local i
+	 i, np = path:match('^%[(%d+)%]()', pos)
+	 if not i then return nil, pos end
+	 keys[#keys + 1] = math.tointeger(tonumber(i))
+      end
+      pos = np
+   end
+   return keys
+end
 
 local function check_name(name)
    if type(name) ~= 'string' or not name:match('^[%a_][%w_]*$') then
@@ -156,6 +180,46 @@ local function finish_count(n)
    n.span = n.count and (n.count - 1) * n.stride + n.size or n.size
 end
 
+-- resolve the selector path of switch sw among the fields of region r
+-- defined so far, normalize enum names in case keys to integers
+local function switch_bind(r, sw)
+   if type(sw.on) == 'function' then return nil, sw.cases end
+   local keys = parse_path(sw.on)
+   if not keys or #keys == 0 then error(fmt("bad selector path '%s'", sw.on), 0) end
+   local s, unit = r, nil
+   for i, k in ipairs(keys) do
+      if math.type(k) == 'integer' then
+	 if not s.count then error(fmt("selector '%s': not an array", sw.on), 0) end
+	 if k >= s.count then error(fmt("selector '%s': index out of range", sw.on), 0) end
+      else
+	 if s.count and i > 1 and math.type(keys[i - 1]) ~= 'integer' then
+	    error(fmt("selector '%s': array needs an index", sw.on), 0)
+	 end
+	 local e = s.byname and s.byname[k]
+	 if not e then error(fmt("selector '%s': no field '%s'", sw.on, k), 0) end
+	 if s._kind == 'unit' then unit = s end
+	 s = e.spec or e
+      end
+   end
+   if s._kind == 'region' or s._kind == 'switch' or (s.bits and #s.bits > 0) or s.count then
+      error(fmt("selector '%s' must be a plain register or bitfield", sw.on), 0)
+   end
+   local u = unit or s
+   if s.precious or u.precious or u._bprecious or s.access == 'wo' or u.access == 'wo' then
+      error(fmt("selector '%s' is precious or write-only", sw.on), 0)
+   end
+   local cases = {}
+   for k, v in pairs(sw.cases) do
+      local key = k
+      if type(k) == 'string' and s._rev then
+	 if s._rev[k] == nil then error(fmt("case '%s' is not an enum name of '%s'", k, sw.on), 0) end
+	 key = s._rev[k]
+      end
+      cases[key] = v
+   end
+   return s, cases
+end
+
 function M.region(name)
    return function(t)
       local n = init('region', 'region', 'region', name, t)
@@ -176,6 +240,10 @@ function M.region(name)
 	 end
 	 if c._hasexpect then n._hasexpect = true end
 	 local e = { spec = c, off = off }
+	 if c._kind == 'switch' then
+	    local ok, err = pcall(function() e.sel, e.cases = switch_bind(n, c) end)
+	    if not ok then error(fmt("%s.%s: %s", name, c.name, err), 2) end
+	 end
 	 n.fields[#n.fields + 1] = e
 	 n.byname[c.name] = e
 	 pos = off + c.span
@@ -279,6 +347,52 @@ function M.bits(name)
       end
       n.lo, n.hi = math.min(a, b), math.max(a, b)
       n.nbits = n.hi - n.lo + 1
+      return n
+   end
+end
+
+-- switch "x" { on = "sibling" | function(parent), [key] = node, ..., default = node }
+function M.switch(name)
+   return function(t)
+      if type(t) ~= 'table' then error(fmt("%s: expected attribute table", tostring(name)), 2) end
+      local a, cases = {}, {}
+      for k, v in pairs(t) do
+	 if type(k) == 'string' and ATTRS.switch[k] then
+	    a[k] = v
+	 elseif type(v) == 'table' and v._kind or type(v) == 'function' then
+	    if type(k) ~= 'string' and math.type(k) ~= 'integer' then
+	       error(fmt("%s: case keys must be integers or strings", tostring(name)), 2)
+	    end
+	    cases[k] = v
+	 else
+	    error(fmt("%s: unknown attribute '%s'", tostring(name), tostring(k)), 2)
+	 end
+      end
+      local n = init('switch', 'switch', 'switch', name, a, 0)
+      if n.on == nil then error(fmt("%s: missing 'on'", name), 2) end
+      n.cases, n.order, n._hasexpect = {}, {}, true
+      local size, names = 0, {}
+      local function add(k, v)
+	 v = node(v)
+	 if v._kind == 'bits' then error(fmt("%s: bits must be inside a register", name), 3) end
+	 if names[v.name] then error(fmt("%s: duplicate variant name '%s'", name, v.name), 3) end
+	 names[v.name] = true
+	 size = math.max(size, v.span)
+	 return v
+      end
+      for k, v in pairs(cases) do n.cases[k] = add(k, v); n.order[#n.order + 1] = k end
+      table.sort(n.order, function(k1, k2)
+	 local n1, n2 = type(k1) == 'number', type(k2) == 'number'
+	 if n1 ~= n2 then return n1 end
+	 return k1 < k2
+      end)
+      if n.default then n.default = add('default', n.default) end
+      if #n.order == 0 and not n.default then error(fmt("%s: no cases", name), 2) end
+      if n.size and n.size < size then
+	 error(fmt("%s: size 0x%x < largest variant 0x%x", name, n.size, size), 2)
+      end
+      n.size = n.size or size
+      n.span = n.size
       return n
    end
 end
@@ -430,6 +544,23 @@ local function elem_set(ctx, spec, off, env, path, v)
    end
 end
 
+-- variant of switch entry e in region rspec at roff, or nil, key
+local function select_variant(ctx, rspec, roff, renv, rpath, e)
+   local sw = e.spec
+   local po = newobj(ctx, rspec, roff, renv, rpath, false)
+   local key
+   if type(sw.on) == 'function' then key = sw.on(po) else key = methods.lookup(po, sw.on) end
+   local v = e.cases[key]
+   if v == nil and type(key) == 'string' and e.sel and e.sel._rev then
+      v = e.cases[e.sel._rev[key]]
+   end
+   return v or sw.default, key
+end
+
+local function no_variant(sw, key)
+   return fmt("no variant for %s=%s", type(sw.on) == 'string' and sw.on or 'on()', show(key))
+end
+
 local function resolve(p, k)
    local s = p.spec
    if p.arr then
@@ -443,7 +574,13 @@ local function resolve(p, k)
    if not e then error(fmt("%s: no field '%s'", p.path, tostring(k)), 3) end
    local path = p.path .. '.' .. k
    if s._kind == 'region' then
-      return 'child', e.spec, p.off + e.off, merge(p.env, e.spec), path
+      local c, env = e.spec, merge(p.env, e.spec)
+      if c._kind == 'switch' then
+	 local v, key = select_variant(p.ctx, s, p.off, p.env, p.path, e)
+	 if not v then error(fmt("%s: %s", path, no_variant(c, key)), 3) end
+	 c, env = v, merge(env, v)
+      end
+      return 'child', c, p.off + e.off, env, path
    end
    return 'bit', e, p.off, merge(p.env, e), path
 end
@@ -546,8 +683,18 @@ local function collect(ctx, spec, off, env, opts, name, root, elem)
       if env.reserved and not opts.reserved then return nil end
       n.kids = {}
       for _, e in ipairs(spec.fields) do
-	 local c = collect(ctx, e.spec, off + e.off, merge(env, e.spec), opts,
-			   e.spec.name, false, false)
+	 local cs, cenv = e.spec, merge(env, e.spec)
+	 local c
+	 if cs._kind == 'switch' then
+	    local v, key = select_variant(ctx, spec, off, env, name, e)
+	    if v then
+	       c = collect(ctx, v, off + e.off, merge(cenv, v), opts, cs.name, false, false)
+	    elseif not (cenv.reserved and not opts.reserved) then
+	       c = { name = cs.name, spec = cs, skipped = no_variant(cs, key) }
+	    end
+	 else
+	    c = collect(ctx, cs, off + e.off, cenv, opts, cs.name, false, false)
+	 end
 	 if c then n.kids[#n.kids + 1] = c end
       end
       return #n.kids > 0 and n or nil
@@ -566,7 +713,7 @@ local function collect(ctx, spec, off, env, opts, name, root, elem)
    end
    -- the object a method is called on counts as explicitly requested
    if env.precious and not opts.precious and not root then
-      n.skipped = 'precious'
+      n.skipped = 'precious, not read'
       return n
    end
    n.raw = read_unit(ctx, spec, off, env, name)
@@ -612,7 +759,7 @@ end
 local function fmtnode(n, depth, out)
    local name = ('  '):rep(depth) .. n.name
    if n.skipped then
-      out[#out + 1] = fmt('%-32s <%s, not read>', name, n.skipped)
+      out[#out + 1] = fmt('%-32s <%s>', name, n.skipped)
    elseif n.raw ~= nil then
       local bad = n.bad and fmt(' (expected %s)', show(n.spec.expect)) or ''
       out[#out + 1] = fmt('%-32s = %s%s', name, fmtval(n), bad)
@@ -738,19 +885,8 @@ OBJ.__pairs = function(o) return methods.fields(o) end
 -- lookup("uart[2].ier.mode") reads, lookup(path, v) writes
 function methods.lookup(o, path, ...)
    if type(path) ~= 'string' then error("path must be a string", 2) end
-   local keys, pos = {}, 1
-   while pos <= #path do
-      local name, np = path:match('^%.?([%a_][%w_]*)()', pos)
-      if name then
-	 keys[#keys + 1] = name
-      else
-	 local i
-	 i, np = path:match('^%[(%d+)%]()', pos)
-	 if not i then error(fmt("bad path '%s' at %d", path, pos), 2) end
-	 keys[#keys + 1] = math.tointeger(tonumber(i))
-      end
-      pos = np
-   end
+   local keys, pos = parse_path(path)
+   if not keys then error(fmt("bad path '%s' at %d", path, pos), 2) end
    if #keys == 0 then return o end
    local cur = o
    for i = 1, #keys - 1 do cur = cur[keys[i]] end
@@ -775,8 +911,16 @@ local function anchors(ctx, spec, off, env, path, out, elem)
    if spec._kind == 'region' then
       for _, e in ipairs(spec.fields) do
 	 local c = e.spec
-	 if c._hasexpect then
-	    anchors(ctx, c, off + e.off, merge(env, c), path .. '.' .. c.name, out)
+	 local cpath = path .. '.' .. c.name
+	 if c._kind == 'switch' then
+	    local v, key = select_variant(ctx, spec, off, env, path, e)
+	    if not v then
+	       out[#out + 1] = cpath .. ': ' .. no_variant(c, key)
+	    elseif v._hasexpect then
+	       anchors(ctx, v, off + e.off, merge(merge(env, c), v), cpath, out)
+	    end
+	 elseif c._hasexpect then
+	    anchors(ctx, c, off + e.off, merge(env, c), cpath, out)
 	 end
       end
       return
@@ -836,18 +980,22 @@ local function attrs(s)
    if s.decode then a[#a + 1] = 'decode' end
    if s.count and s.stride ~= s.size then a[#a + 1] = fmt('stride=0x%x', s.stride) end
    if s.expect ~= nil then a[#a + 1] = 'expect=' .. show(s.expect) end
+   if s._kind == 'switch' then
+      a[#a + 1] = 'on=' .. (type(s.on) == 'string' and s.on or 'function')
+   end
    if s.doc then a[#a + 1] = '-- ' .. s.doc end
    return table.concat(a, ' ')
 end
 
-local function pplines(s, off, depth, out)
-   local name = ('  '):rep(depth) .. s.name .. (s.count and fmt('[%d]', s.count) or '')
+local function pplines(s, off, depth, out, label)
+   local name = ('  '):rep(depth) .. (label or '') .. s.name
+      .. (s.count and fmt('[%d]', s.count) or '')
    local line
    if s._kind == 'bits' then
       local r = s.lo == s.hi and fmt('[%d]', s.lo) or fmt('[%d:%d]', s.hi, s.lo)
       line = fmt('%-32s %8s %-8s %s', name, '', r, attrs(s))
    else
-      local ty = s._kind == 'region' and fmt('{0x%x}', s.size)
+      local ty = (s._kind == 'region' or s._kind == 'switch') and fmt('{0x%x}', s.size)
 	 or (s.width == 1 and s.size > 1) and fmt('%s[%d]', s.type, s.size)
 	 or s.type
       line = fmt('%-32s 0x%06x %-8s %s', name, off, ty, attrs(s))
@@ -855,6 +1003,12 @@ local function pplines(s, off, depth, out)
    out[#out + 1] = line:gsub('%s+$', '')
    for _, e in ipairs(s.fields or s.bits or {}) do
       pplines(e.spec or e, off + (e.off or 0), depth + 1, out)
+   end
+   if s._kind == 'switch' then
+      for _, k in ipairs(s.order) do
+	 pplines(s.cases[k], off, depth + 1, out, 'case ' .. show(k) .. ': ')
+      end
+      if s.default then pplines(s.default, off, depth + 1, out, 'default: ') end
    end
 end
 
@@ -919,6 +1073,18 @@ cdecl = function(s, ind, out, elem)
       out[#out + 1] = ind .. 'struct {' .. ccomment(s)
       cfields(s, ind .. '\t', out)
       out[#out + 1] = fmt('%s} %s%s;', ind, s.name, suffix)
+   elseif s._kind == 'switch' then
+      out[#out + 1] = ind .. 'union {' .. ccomment(s)
+      local vs = {}
+      for _, k in ipairs(s.order) do vs[#vs + 1] = s.cases[k] end
+      vs[#vs + 1] = s.default
+      local max = 0
+      for _, v in ipairs(vs) do
+	 cdecl(v, ind .. '\t', out)
+	 max = math.max(max, v.count and v.count * v.stride or v.size)
+      end
+      if s.size > max then out[#out + 1] = fmt('%s\tuint8_t _size[0x%x];', ind, s.size) end
+      out[#out + 1] = fmt('%s} %s;', ind, s.name)
    elseif s.bits and #s.bits > 0 then
       local t = CT[s.type]
       local sorted = { table.unpack(s.bits) }
@@ -1074,6 +1240,7 @@ end
 function M.new(spec, be, base, opts)
    spec = node(spec)
    if spec._kind == 'bits' then error("bits need an enclosing register", 2) end
+   if spec._kind == 'switch' then error("switch needs an enclosing region", 2) end
    if type(be) == 'userdata' then be = M.mmap(be) end
    if type(be) ~= 'table' or not be.read then error("expected a backend", 2) end
    if base ~= nil and not is_off(base) then

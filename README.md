@@ -27,6 +27,7 @@ as CPU registers or EEPROM contents, and to read and write them:
     - [bits](#bits)
     - [str and bytes](#str-and-bytes)
     - [Arrays](#arrays)
+    - [switch](#switch)
     - [Templates](#templates)
 - [Attributes](#attributes)
     - [access](#access)
@@ -234,6 +235,40 @@ region "dma" { count = 8, stride = 0x40, ... }
 > soc.uart[1].ier.mode
 dma
 ```
+
+### switch
+
+Variant layouts, selected by the value of an earlier field, e.g. an EEPROM
+format version:
+
+```lua
+region "board" { endian = "be",
+   ms.str "magic" { 4, expect = "BRD1" },
+   ms.u16 "version",
+   ms.switch "data" { on = "version",
+      [1] = region "v1" { ms.str "serial" { 8 } },
+      [2] = region "v2" { ms.str "serial" { 16 }, ms.bytes "mac" { 6 } },
+      default = ms.bytes "raw" { 22 },
+   },
+   ms.u32 "crc",
+}
+```
+
+```lua
+> o.data.serial          -- reads version, then the v1 or v2 serial
+SN-42
+> o:tolua()
+{ magic = "BRD1", version = 2, data = { serial = "SN-42", mac = ... }, crc = ... }
+```
+
+- `on` is the path of an earlier field relative to the region (`"version"`,
+  `"hdr.ver"`), or `function(parent)` returning the key
+- keys are the field's decoded values: integers, enum names, strings
+- the switch takes the size of its largest variant, like a union, so later
+  fields keep fixed offsets; `size` can make it larger
+- a value without a variant and without `default` is an error on access, a
+  mismatch for `ms.new` and `verify`, and `<no variant for version=0x3>` in
+  `dump`
 
 ### Templates
 

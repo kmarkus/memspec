@@ -33,6 +33,21 @@ local function logged(s)
    return l
 end
 
+local CC = io.popen('command -v cc'):read('l')
+
+local function compile(src)
+   local base = os.tmpname()
+   local f = assert(io.open(base .. '.c', 'w'))
+   f:write('#include <stdint.h>\n#include <stddef.h>\n', src)
+   f:close()
+   local log = base .. '.log'
+   local ok = os.execute(('cc -std=c11 -Wall -Werror -o %s %s.c >%s 2>&1 && %s')
+			 :format(base, base, log, base))
+   local msg = io.open(log):read('a')
+   os.remove(base .. '.c'); os.remove(base); os.remove(log)
+   return ok, msg
+end
+
 -- one object over a fresh buffer
 local function obj(spec, s) local be = buf(s); return ms.new(spec, be), be end
 
@@ -727,6 +742,180 @@ function TestDiff:test_order_and_missing()
 end
 
 ------------------------------------------------------------------------
+TestSwitch = {}
+
+local function board_spec()
+   return region 'board' { endian = 'be',
+      str 'magic' { 4, expect = 'BRD1' },
+      u16 'version',
+      ms.switch 'data' { on = 'version',
+	 [1] = region 'v1' { str 'serial' { 8 } },
+	 [2] = region 'v2' { str 'serial' { 16, expect = function(v) return #v > 0 end },
+			     bytes 'mac' { 6 } },
+      },
+      u32 'crc',
+   }
+end
+
+local function board_img(ver, body)
+   body = body .. zeros(22 - #body)
+   return 'BRD1' .. string.pack('>I2', ver) .. body .. string.pack('>I4', 0xdeadbeef)
+end
+
+function TestSwitch:test_layout()
+   local b = board_spec()
+   lu.assertEquals(b.byname.data.spec.size, 22)	-- largest variant
+   lu.assertEquals(b.byname.crc.off, 4 + 2 + 22)
+   lu.assertEquals(ms.switch 'x' { on = function() end, size = 0x40, [0] = u8 'a' }.size, 0x40)
+end
+
+function TestSwitch:test_select_by_version()
+   local o = ms.new(board_spec(), buf(board_img(1, 'SN-1')))
+   lu.assertEquals(o.data.serial, 'SN-1')
+   lu.assertErrorMsgContains("board.data: no field 'mac'", function() return o.data.mac end)
+   lu.assertEquals(o.crc, 0xdeadbeef)
+   local o2 = ms.new(board_spec(), buf(board_img(2, 'SN-22' .. zeros(11) .. '\1\2\3\4\5\6')))
+   lu.assertEquals(o2.data.serial, 'SN-22')
+   lu.assertEquals(o2.data.mac, '\1\2\3\4\5\6')
+   lu.assertEquals(tostring(o2.data), 'memspec region board.data @0x6')
+end
+
+function TestSwitch:test_tolua_dump_lookup()
+   local o = ms.new(board_spec(), buf(board_img(1, 'SN-1')))
+   lu.assertEquals(o:tolua(), { magic = 'BRD1', version = 1, data = { serial = 'SN-1' }, crc = 0xdeadbeef })
+   lu.assertStrContains(ms.dumps(o), '  data\n    serial                       = "SN-1"')
+   lu.assertEquals(o:lookup('data.serial'), 'SN-1')
+end
+
+function TestSwitch:test_unknown_variant()
+   local ok, err = pcall(ms.new, board_spec(), buf(board_img(3, '')))
+   lu.assertFalse(ok)
+   lu.assertStrContains(err, 'board.data: no variant for version=0x3')
+   local o = ms.new(board_spec(), buf(board_img(3, '')), 0, { verify = false })
+   lu.assertErrorMsgContains('board.data: no variant for version=0x3', function() return o.data end)
+   lu.assertStrContains(ms.dumps(o), 'data%s+<no variant for version=0x3>', true)
+   lu.assertNil(o:tolua().data)
+   lu.assertEquals(o.crc, 0xdeadbeef)
+end
+
+function TestSwitch:test_expect_inside_variant()
+   lu.assertErrorMsgContains('board.data.serial: expected check function', function()
+      ms.new(board_spec(), buf(board_img(2, ''))) end)
+   lu.assertNotNil(ms.new(board_spec(), buf(board_img(1, ''))))	-- v1 has no anchor
+end
+
+function TestSwitch:test_default()
+   local spec = region 'r' { u8 'type',
+      ms.switch 'body' { on = 'type', [1] = u16 'a', default = bytes 'raw' { 2 } } }
+   lu.assertEquals(ms.new(spec, buf('\1\5\0')).body, 5)
+   lu.assertEquals(ms.new(spec, buf('\9\5\0')).body, '\5\0')
+end
+
+function TestSwitch:test_enum_selector()
+   local spec = region 'r' {
+      u8 'kind' { enum = { [0] = 'none', 'temp', 'volt' } },
+      ms.switch 'val' { on = 'kind', temp = s16 't', volt = u16 'mv', [0] = region 'none' { size = 2 } },
+   }
+   lu.assertEquals(ms.new(spec, buf('\1\246\255')).val, -10)
+   lu.assertEquals(ms.new(spec, buf('\2\246\255')).val, 0xfff6)
+   lu.assertEquals(ms.new(spec, buf('\0\0\0')):tolua().val, nil)
+   lu.assertErrorMsgContains("case 'amps' is not an enum name of 'kind'", function()
+      return region 'r' { u8 'kind' { enum = { [0] = 'none' } },
+			  ms.switch 'v' { on = 'kind', amps = u8 'a' } } end)
+end
+
+function TestSwitch:test_string_and_nested_selectors()
+   local spec = region 'r' {
+      str 'magic' { 4 },
+      u32 'hdr' { bits 'ver' { 0, 3 }, bits 'flags' { 4, 7 } },
+      ms.switch 'a' { on = 'magic', BRD1 = u8 'one', BRD2 = u16 'two' },
+      ms.switch 'b' { on = 'hdr.ver', [5] = u8 'five' },
+   }
+   local o = ms.new(spec, buf('BRD2' .. string.pack('<I4I2B', 0x15, 0x0102, 9)))
+   lu.assertEquals(o.a, 0x0102)
+   lu.assertEquals(o.b, 9)
+end
+
+function TestSwitch:test_function_selector()
+   local spec = region 'r' { u8 'x', u8 'y',
+      ms.switch 'v' { on = function(p) return p.x + p.y end, [3] = u8 'three', [4] = u8 'four' } }
+   lu.assertEquals(ms.new(spec, buf('\1\2\7')).v, 7)
+   lu.assertErrorMsgContains('no variant for on()=0x5', function() ms.new(spec, buf('\2\3\7')) end)
+end
+
+function TestSwitch:test_writes()
+   local o, be = obj(board_spec(), board_img(1, ''))
+   o.data.serial = 'X'
+   lu.assertEquals(be:tostring():sub(7, 8), 'X\0')
+   o:fromlua({ version = 2, data = { serial = 'Y', mac = '\1\1\1\1\1\1' } })	-- spec order
+   lu.assertEquals(o.data.mac, '\1\1\1\1\1\1')
+   lu.assertEquals(o.data.serial, 'Y')
+   o.data = { serial = 'Z' }
+   lu.assertEquals(o.data.serial, 'Z')
+end
+
+function TestSwitch:test_inherits()
+   local spec = region 'r' { endian = 'be', u8 'k',
+      ms.switch 's' { on = 'k', access = 'ro', [1] = u16 'v' } }
+   local o = obj(spec, '\1\1\2')
+   lu.assertEquals(o.s, 0x0102)
+   lu.assertErrorMsgContains('r.s: read-only', function() o.s = 1 end)
+end
+
+function TestSwitch:test_arrays_of_regions_with_switch()
+   local rec = region 'rec' { count = 2, u8 't', ms.switch 'v' { on = 't', [1] = u8 'a', [2] = s8 'b' } }
+   local o = obj(region 'r' { rec }, '\1\5\2\255')
+   lu.assertEquals({ o.rec[0].v, o.rec[1].v }, { 5, -1 })
+   lu.assertEquals(o:tolua(), { rec = { [0] = { t = 1, v = 5 }, [1] = { t = 2, v = -1 } } })
+end
+
+function TestSwitch:test_spec_errors()
+   local cases = {
+      { "missing 'on'", function() return ms.switch 's' { [1] = u8 'a' } end },
+      { 'no cases', function() return ms.switch 's' { on = 'x' } end },
+      { "unknown attribute 'onn'", function() return ms.switch 's' { onn = 'x', [1] = u8 'a' } end },
+      { 'on must be a path or a function', function() return ms.switch 's' { on = 1, [1] = u8 'a' } end },
+      { "duplicate variant name 'a'", function() return ms.switch 's' { on = 'x', [1] = u8 'a', [2] = u16 'a' } end },
+      { 'bits must be inside a register', function() return ms.switch 's' { on = 'x', [1] = bits 'b' { 0 } } end },
+      { 'size 0x1 < largest variant 0x2', function() return ms.switch 's' { on = 'x', size = 1, [1] = u16 'a' } end },
+      { "r.s: selector 'x': no field 'x'", function() return region 'r' { ms.switch 's' { on = 'x', [1] = u8 'a' } } end },
+      { "selector 'k': no field 'k'", function()	-- must precede the switch
+	 return region 'r' { ms.switch 's' { on = 'k', [1] = u8 'a' }, u8 'k' } end },
+      { "selector 'k' is precious or write-only", function()
+	 return region 'r' { u8 'k' { precious = true }, ms.switch 's' { on = 'k', [1] = u8 'a' } } end },
+      { "selector 'k' is precious or write-only", function()
+	 return region 'r' { u8 'k' { access = 'wo' }, ms.switch 's' { on = 'k', [1] = u8 'a' } } end },
+      { "selector 'h' must be a plain register", function()
+	 return region 'r' { u8 'h' { bits 'x' { 0 } }, ms.switch 's' { on = 'h', [1] = u8 'a' } } end },
+      { "selector 'h.x.y': no field 'y'", function()
+	 return region 'r' { u8 'h' { bits 'x' { 0 } }, ms.switch 's' { on = 'h.x.y', [1] = u8 'a' } } end },
+      { "bad selector path 'a..b'", function()
+	 return region 'r' { u8 'a', ms.switch 's' { on = 'a..b', [1] = u8 'c' } } end },
+      { 'switch needs an enclosing region', function()
+	 ms.new(ms.switch 's' { on = 'x', [1] = u8 'a' }, buf('\0')) end },
+   }
+   for _, c in ipairs(cases) do lu.assertErrorMsgContains(c[1], c[2]) end
+end
+
+function TestSwitch:test_pp_and_cstruct()
+   local pp = ms.pps(board_spec())
+   lu.assertStrContains(pp, 'data                           0x000006 {0x16}   on=version')
+   lu.assertStrContains(pp, 'case 0x1: v1                 0x000006 {0x8}')
+   lu.assertStrContains(pp, 'case 0x2: v2                 0x000006 {0x16}')
+   local c = ms.cstruct(board_spec())
+   lu.assertStrContains(c, '\tunion {\t/* on=version */\n\t\tstruct {\n')
+   lu.assertStrContains(c, '\t} data;')
+   lu.skipIf(not CC, 'no C compiler')
+   local ok, msg = compile(c .. [[
+_Static_assert(sizeof(struct board) == 32, "size");
+_Static_assert(offsetof(struct board, data.v2.mac) == 22, "mac");
+_Static_assert(offsetof(struct board, crc) == 28, "crc");
+int main(void) { return 0; }
+]])
+   lu.assertTrue(ok, msg)
+end
+
+------------------------------------------------------------------------
 TestWrite = {}
 
 function TestWrite:test_scalars()
@@ -1211,21 +1400,6 @@ end
 
 ------------------------------------------------------------------------
 TestCStruct = {}
-
-local CC = io.popen('command -v cc'):read('l')
-
-local function compile(src)
-   local base = os.tmpname()
-   local f = assert(io.open(base .. '.c', 'w'))
-   f:write('#include <stdint.h>\n#include <stddef.h>\n', src)
-   f:close()
-   local log = base .. '.log'
-   local ok = os.execute(('cc -std=c11 -Wall -Werror -o %s %s.c >%s 2>&1 && %s')
-			 :format(base, base, log, base))
-   local msg = io.open(log):read('a')
-   os.remove(base .. '.c'); os.remove(base); os.remove(log)
-   return ok, msg
-end
 
 function TestCStruct:test_text()
    lu.assertEquals(ms.cstruct(u32 'r' { bits 'a' { 1 }, bits 'b' { 4, 5, access = 'ro' } }), table.concat({

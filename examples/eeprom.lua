@@ -1,4 +1,4 @@
--- parse and modify an EEPROM image
+-- parse and modify an EEPROM image with a versioned layout
 -- usage: lua examples/eeprom.lua [image]
 
 package.path = (arg[0]:match('(.*/)') or './') .. '../?.lua;' .. package.path
@@ -10,9 +10,11 @@ end
 
 local spec = ms.region 'board_info' { endian = 'be',
    ms.str 'magic' { 4, expect = 'BRD1' },
-   ms.u16 'version' { expect = function(v) return v >= 1 end },
-   ms.str 'serial' { 16 },
-   ms.bytes 'mac' { 6, decode = mac },
+   ms.u16 'version',
+   ms.switch 'data' { on = 'version',
+      [1] = ms.region 'v1' { ms.str 'serial' { 8 } },
+      [2] = ms.region 'v2' { ms.str 'serial' { 16 }, ms.bytes 'mac' { 6, decode = mac } },
+   },
    ms.u32 'crc',
 }
 
@@ -26,9 +28,10 @@ end
 
 local be = ms.buffer(img)
 local ee = ms.new(spec, be)
+ee:pp()
 ee:dump()
 local t = ee:tolua()
-print(t.serial, t.mac)
-ee.serial = 'SN-0043'
+print(t.data.serial, t.data.mac)
+ee.data.serial = 'SN-0043'
 ee:dump()
 -- be:tostring() is the modified image
