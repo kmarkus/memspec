@@ -574,6 +574,159 @@ function TestExpect:test_dump_and_pp()
 end
 
 ------------------------------------------------------------------------
+TestW1C = {}
+
+local function irq_spec(w1c_reg)
+   return u32 'irq' { w1c = w1c_reg,
+      bits 'en' { 0 },
+      bits 'mode' { 1, 2 },
+      bits 'pend' { 4, w1c = true },
+      bits 'err' { 5, w1c = true },
+   }
+end
+
+function TestW1C:test_rmw_does_not_clear_pending()
+   local be = logged(string.pack('<I4', 0xff30))	-- pend, err set, unnamed 0xff00
+   local o = ms.new(irq_spec(), be)
+   o.en = 1
+   lu.assertEquals(be.log, { 'r@0', 'w@0=ff01' })
+end
+
+function TestW1C:test_explicit_write_clears()
+   local be = logged(string.pack('<I4', 0x30))
+   local o = ms.new(irq_spec(), be)
+   o.pend = 1
+   lu.assertEquals(be.log[2], 'w@0=10')
+   be:clear()
+   o:fromlua({ err = 1, mode = 2 })
+   lu.assertEquals(be.log, { 'r@0', 'w@0=24' })
+end
+
+function TestW1C:test_whole_register()
+   local be = logged(string.pack('<I4', 0xffffffff))
+   local o = ms.new(irq_spec(true), be)
+   o.mode = 1
+   lu.assertEquals(be.log[2], 'w@0=2')
+   lu.assertEquals(irq_spec(true)._w1c, 0xffffffff)
+   lu.assertEquals(irq_spec()._w1c, 0x30)
+end
+
+function TestW1C:test_raw_and_full_writes_unchanged()
+   local be = logged(zeros(4))
+   local o = ms.new(irq_spec(), be)
+   o(0x31)
+   o:fromlua({ en = 1, mode = 0, pend = 1, err = 0 })
+   lu.assertEquals(be.log, { 'w@0=31', 'r@0', 'w@0=11' })
+end
+
+function TestW1C:test_wo_shadow()
+   local be = logged(zeros(4))
+   local o = ms.new(u32 'w' { access = 'wo', bits 'a' { 0 }, bits 'c' { 1, w1c = true } }, be)
+   o.c = 1
+   o.a = 1
+   lu.assertEquals(be.log, { 'w@0=2', 'w@0=1' })
+end
+
+function TestW1C:test_spec_and_output()
+   lu.assertErrorMsgContains('w1c must be a boolean', function() return bits 'x' { 0, w1c = 1 } end)
+   lu.assertErrorMsgContains("unknown attribute 'w1c'", function() return region 'r' { w1c = true, u8 'a' } end)
+   lu.assertStrContains(ms.pps(irq_spec()), 'pend%s+%[4%]%s+w1c', true)
+   lu.assertStrContains(ms.cstruct(irq_spec()), 'uint32_t pend:1;\t/* w1c */')
+end
+
+------------------------------------------------------------------------
+TestFile = {}
+
+local function tmpfile(content)
+   local name = os.tmpname()
+   local f = assert(io.open(name, 'wb'))
+   f:write(content)
+   f:close()
+   return name
+end
+
+local function slurp(name)
+   local f = assert(io.open(name, 'rb'))
+   local s = f:read('a')
+   f:close()
+   return s
+end
+
+function TestFile:test_read_write()
+   local name = tmpfile('BRD1' .. string.pack('>I2', 3) .. zeros(2))
+   local be = ms.file(name, 'be')
+   local o = ms.new(region 'ee' { endian = 'be', ms.str 'magic' { 4, expect = 'BRD1' },
+				  u16 'version', u16 'flags' }, be)
+   lu.assertEquals(o.version, 3)
+   o.version = 4
+   o.flags = 0x0102
+   lu.assertEquals(slurp(name), 'BRD1\0\4\1\2')
+   lu.assertEquals(o.version, 4)
+   be:close()
+   os.remove(name)
+end
+
+function TestFile:test_endian()
+   local name = tmpfile(string.pack('<I4', 0x01020304))
+   lu.assertEquals(ms.file(name).endian, ms.host_endian)
+   lu.assertEquals(ms.file(name, 'le'):read(0, 4), 0x01020304)
+   lu.assertEquals(ms.file(name, 'be'):read(0, 4), 0x04030201)
+   lu.assertErrorMsgContains('file: endian must be le or be', function() ms.file(name, 'x') end)
+   os.remove(name)
+end
+
+function TestFile:test_errors()
+   lu.assertErrorMsgContains('file: /nonexistent/x', function() ms.file('/nonexistent/x') end)
+   local name = tmpfile('\1\2')
+   local be = ms.file(name, 'le')
+   lu.assertErrorMsgContains('short read at 0x0+4', function() be:read(0, 4) end)
+   lu.assertErrorMsgContains('short read at 0x2+1', function() be:read(2, 1) end)
+   os.remove(name)
+end
+
+function TestFile:test_read_only()
+   local name = tmpfile('\7\0')
+   os.execute('chmod 444 ' .. name)
+   local be = ms.file(name, 'le')
+   local o = ms.new(u16 'v' {}, be)
+   lu.assertEquals(o(), 7)
+   lu.assertErrorMsgContains('opened read-only', function() o(1) end)
+   os.remove(name)
+end
+
+------------------------------------------------------------------------
+TestDiff = {}
+
+function TestDiff:test_snapshots()
+   local o, be = obj(soc_spec(), soc_mem())
+   local a = o:tolua()
+   o.uart[2].ier.mode = 'irq'
+   o.cfg.div = 3
+   o.temp = 5
+   local d = ms.diff(a, o:tolua())
+   lu.assertEquals(d, {
+      { path = 'cfg.div', old = 10, new = 3 },
+      { path = 'temp', old = -10, new = 5 },
+      { path = 'uart[2].ier.mode', old = 'off', new = 'irq' },
+   })
+   lu.assertEquals(ms.diff(a, a), {})
+end
+
+function TestDiff:test_order_and_missing()
+   local d = ms.diff({ b = 1, a = { [10] = 1, [2] = 2, x = 1 } },
+		     { a = { [10] = 1, [2] = 3, y = 2 }, c = 3 })
+   lu.assertEquals(d, {
+      { path = 'a[2]', old = 2, new = 3 },
+      { path = 'a.x', old = 1 },
+      { path = 'a.y', new = 2 },
+      { path = 'b', old = 1 },
+      { path = 'c', new = 3 },
+   })
+   lu.assertEquals(ms.diff(1, 2), { { path = '', old = 1, new = 2 } })
+   lu.assertEquals(ms.diff({ a = 1 }, { a = { b = 1 } }), { { path = 'a', old = 1, new = { b = 1 } } })
+end
+
+------------------------------------------------------------------------
 TestWrite = {}
 
 function TestWrite:test_scalars()

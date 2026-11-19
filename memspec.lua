@@ -34,10 +34,10 @@ local ATTRS = {
    region = set('at', 'count', 'stride', 'size', 'volatile', 'endian',
 		table.unpack(COMMON)),
    unit = set('at', 'count', 'stride', 'volatile', 'endian', 'enum',
-	      'decode', 'encode', 'reset', 'expect', table.unpack(COMMON)),
+	      'decode', 'encode', 'reset', 'expect', 'w1c', table.unpack(COMMON)),
    bytes = set('at', 'count', 'stride', 'decode', 'encode', 'expect',
 	       table.unpack(COMMON)),
-   bits = set('enum', 'decode', 'encode', 'expect', table.unpack(COMMON)),
+   bits = set('enum', 'decode', 'encode', 'expect', 'w1c', table.unpack(COMMON)),
 }
 
 -- attribute value checks
@@ -58,6 +58,7 @@ local VCHECK = {
    enum = { is('table'), 'a table' },
    decode = { is('function'), 'a function' },
    encode = { is('function'), 'a function' },
+   w1c = { is('boolean'), 'a boolean' },
    expect = { function(v) return set('number', 'string', 'function')[type(v)] end,
 	      'a number, string or function' },
 }
@@ -227,6 +228,12 @@ local function unit(typ)
 	    end
 	 end
 	 if n.expect ~= nil then n._hasexpect = true end
+	 -- write-1-to-clear bits, written as 0 unless written explicitly
+	 n._w1c = 0
+	 for _, c in ipairs(n.bits) do
+	    if c.w1c then n._w1c = n._w1c | (mask(c.nbits) << c.lo) end
+	 end
+	 if n.w1c then n._w1c = mask(ti.w * 8) end
 	 if n._hasexpect and (n.precious or n._bprecious or n.access == 'wo') then
 	    error(fmt("%s: expect on a precious or write-only register", name), 2)
 	 end
@@ -461,6 +468,7 @@ local function rmw(p, upd)
    else
       base = read_unit(p.ctx, s, p.off, env, p.path)
    end
+   base = base & ~s._w1c
    write_unit(p.ctx, s, p.off, env, p.path, (base & ~cover) | new)
 end
 
@@ -820,6 +828,7 @@ local function attrs(s)
    local a = {}
    if s.access then a[#a + 1] = s.access end
    if s.precious or s._bprecious then a[#a + 1] = 'precious' end
+   if s.w1c then a[#a + 1] = 'w1c' end
    if s.reserved then a[#a + 1] = 'reserved' end
    if s.volatile == false then a[#a + 1] = 'nonvolatile' end
    if s.endian and s.endian ~= 'native' then a[#a + 1] = s.endian end
@@ -994,6 +1003,66 @@ function M.mmap(m)
       read = function(self, off, w) return self.m[RD[w]](self.m, off) end,
       write = function(self, off, w, v) self.m[WR[w]](self.m, off, v) end,
    }
+end
+
+-- file backend, e.g. sysfs eeprom or nvmem; read-only if not writable
+function M.file(path, endian)
+   endian = endian or HOST
+   if endian ~= 'le' and endian ~= 'be' then
+      error("file: endian must be le or be", 2)
+   end
+   local f, ro = io.open(path, 'r+b'), false
+   if not f then
+      local err
+      f, err = io.open(path, 'rb')
+      if not f then error("file: " .. err, 2) end
+      ro = true
+   end
+   f:setvbuf('no')
+   local b = { f = f, path = path, endian = endian }
+   function b:read(off, w)
+      self.f:seek('set', off)
+      local s = self.f:read(w)
+      if not s or #s < w then
+	 error(fmt("file %s: short read at 0x%x+%d", self.path, off, w), 0)
+      end
+      return (string.unpack(ifmt(w, self.endian), s))
+   end
+   function b:write(off, w, v)
+      if ro then error(fmt("file %s: opened read-only", self.path), 0) end
+      self.f:seek('set', off)
+      assert(self.f:write(string.pack(ifmt(w, self.endian), v)))
+      assert(self.f:flush())
+   end
+   function b:close() self.f:close() end
+   return b
+end
+
+-- differences between two tolua() tables: { {path, old, new}, ... },
+-- sorted by path; keys missing on one side give nil
+function M.diff(a, b)
+   local out = {}
+   local function key(prefix, k)
+      if math.type(k) == 'integer' then return fmt('%s[%d]', prefix, k) end
+      return prefix == '' and k or prefix .. '.' .. k
+   end
+   local function walk(x, y, prefix)
+      if type(x) == 'table' and type(y) == 'table' then
+	 local keys, seen = {}, {}
+	 for k in pairs(x) do keys[#keys + 1] = k; seen[k] = true end
+	 for k in pairs(y) do if not seen[k] then keys[#keys + 1] = k end end
+	 table.sort(keys, function(k1, k2)
+	    local n1, n2 = type(k1) == 'number', type(k2) == 'number'
+	    if n1 ~= n2 then return n1 end
+	    return k1 < k2
+	 end)
+	 for _, k in ipairs(keys) do walk(x[k], y[k], key(prefix, k)) end
+      elseif x ~= y then
+	 out[#out + 1] = { path = prefix, old = x, new = y }
+      end
+   end
+   walk(a, b, '')
+   return out
 end
 
 function M.devmem(file, off, len)

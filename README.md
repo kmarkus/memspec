@@ -31,6 +31,7 @@ as CPU registers or EEPROM contents, and to read and write them:
 - [Attributes](#attributes)
     - [access](#access)
     - [precious](#precious)
+    - [w1c](#w1c)
     - [volatile](#volatile)
     - [endian](#endian)
     - [expect](#expect)
@@ -245,6 +246,7 @@ arguments. See `uart` in the [Quickstart](#quickstart).
 |----------------------------|---------------------|-----------|----------|----------------------------|
 | `access`                   | all                 | yes       | `rw`     | `ro`, `rw` or `wo`         |
 | `precious`                 | all                 | yes       | `false`  | read only when requested   |
+| `w1c`                      | register, bits      | no        | `false`  | write 1 to clear           |
 | `volatile`                 | region, register    | yes       | `true`   | `false`: cache reads       |
 | `endian`                   | region, register    | yes       | `native` | `native`, `le` or `be`     |
 | `reserved`                 | all                 | yes       | `false`  | hidden in `tolua`, `dump`  |
@@ -286,6 +288,28 @@ u32 "lsr" { bits "dr" { 0 }, bits "oe" { 1, precious = true } }
 - indexing reads it: `soc.uart[0].rbr` is an explicit request
 - a bitfield write needs a read-modify-write and is an error, unless all bits
   are written at once
+
+### w1c
+
+Write-1-to-clear bits, typical for interrupt status. A read-modify-write of
+other fields would write pending 1s back and clear them, so `w1c` bits are
+written as 0 unless they are written explicitly:
+
+```lua
+u32 "irq" {
+   bits "en"   { 0 },
+   bits "pend" { 4, w1c = true },
+}
+```
+
+```lua
+> o.irq.en = 1        -- pend stays pending
+> o.irq.pend = 1      -- clears pend
+```
+
+`w1c = true` on a register makes all its bits `w1c`. Raw writes and
+`fromlua` with a value for the bit write what they are given, so restoring a
+snapshot with a pending bit set clears it.
 
 ### volatile
 
@@ -380,6 +404,15 @@ soc:fromlua(soc:tolua{ access = "rw" })  -- save and restore
 soc.uart[0].ier:fromlua(0x21)            -- integer: raw register write
 ```
 
+`ms.diff(a, b)` compares two such tables:
+
+```lua
+> before = soc:tolua()
+> soc.uart[1].ier.mode = "irq"
+> for _, d in ipairs(ms.diff(before, soc:tolua())) do print(d.path, d.old, d.new) end
+uart[1].ier.mode	dma	irq
+```
+
 | Option            | Effect                                           |
 |-------------------|--------------------------------------------------|
 | `access = "rw"`   | only fields with this access                     |
@@ -411,7 +444,13 @@ soc.uart[0].ier:fromlua(0x21)            -- integer: raw register write
 ms.devmem("/dev/mem", 0x44e00000, size)    -- mmap via lua-devmem
 ms.new(spec, devmem.new(file, off, len))   -- a devmem mapping is wrapped
 ms.buffer(str [, "le" | "be"])             -- string, be:tostring() for result
+ms.file(path [, "le" | "be"])              -- file, e.g. sysfs eeprom or nvmem
 ```
+
+`ms.file` opens read-only if the file is not writable, writes then fail.
+EEPROMs behind I2C are available as files via their kernel drivers, e.g.
+`/sys/bus/nvmem/devices/<dev>/nvmem` or
+`/sys/bus/i2c/devices/<bus>-<addr>/eeprom`.
 
 A custom backend is a table with `read(self, off, width)`, `write(self, off,
 width, value)` and optionally `endian` (default: host).
@@ -423,7 +462,9 @@ width, value)` and optionally `endian` (default: host).
 | `ms.new(spec, be [, base [, opts]])` | object, `{ verify = false }` skips anchors |
 | `ms.buffer(str [, endian])`          | string buffer backend                      |
 | `ms.devmem(file, off, len)`          | devmem backend                             |
+| `ms.file(path [, endian])`           | file backend, `be:close()` closes it       |
 | `ms.mmap(m)`                         | wrap a devmem mapping                      |
+| `ms.diff(a, b)`                      | `{ {path, old, new}, ... }` of two tables  |
 | `ms.pp(x)`, `ms.pps(x)`              | print or return the structure              |
 | `ms.dumps(o [, opts])`               | return what `o:dump()` prints              |
 | `ms.cstruct(x)`                      | C struct of a spec or object               |
