@@ -1,161 +1,442 @@
-# memspec: declarative memory destructuring DSL
+<div align="center">
 
-memspec is a plain Lua DSL (Lua 5.3+) for describing memory regions
-declaratively and accessing them:
+# memspec
 
-- **declarative description** of memory regions of arbitrary size down to bit
-  granularity
-- **properties**: type (integer, float, string, enum, ...), `ro`, `rw`, `wo`,
-  `precious` (e.g. registers that reset when read), `reserved` (hidden),
-  `volatile` (re-read on every access, the default)
-- **conversion functions** (`decode`, `encode`) per field
-- **hierarchical composition**, with templates as plain Lua functions
-- **outputs**: structure tree (`pp`), C struct (`cstruct`), value dump
-  (`dump`), Lua tables (`tolua` / `fromlua`)
-- **backends**: mmap'ed memory via [lua-devmem](../devmem) or string buffers
+**[Quickstart](#quickstart) · [Spec](#spec) · [Attributes](#attributes) · [Objects](#objects) · [Backends](#backends) · [Functions](#functions) · [Tests](#tests)**
 
-## Spec
+</div>
 
-There is one node type, the region. The constructors only set its attributes:
+`memspec` is a declarative Lua DSL (5.3+) to describe memory regions, such
+as CPU registers or EEPROM contents, and to read and write them:
 
-| Constructor                    | Meaning                                         |
-|--------------------------------|-------------------------------------------------|
-| `region "x" { ... }`           | container, never read as a whole                |
-| `u8/u16/u32/u64 "x" { ... }`   | access unit (register), read/written atomically |
-| `s8..s64`, `f32`, `f64`        | signed and float access units                   |
-| `str "x" { n }`, `bytes "x" { n }` | NUL padded string, raw bytes                |
-| `bits "x" { lo [, hi] }`       | bitfield of the enclosing access unit           |
+- **hierarchical** specs of regions, registers and bitfields, with templates as
+  plain Lua functions
+- **objects** that can be indexed, written, iterated and dumped
+- **safe** access: `precious` registers (e.g. clear on read) are never read
+  implicitly, `expect` anchors catch a wrong base address
+- **conversion** of the whole tree to and from Lua tables, filtered by access
+- **output** as a value dump, structure tree or C struct
+- **backends** for `/dev/mem` via [lua-devmem](../devmem) and string buffers
 
-Attributes:
+**Table of Contents**
 
-- **layout**: `at=` (offset in the parent), `count=` and `stride=` (array,
-  indexed from 0), `size=` (region size)
-- **inherited**: `access`, `endian` (`native`/`le`/`be`), `volatile`,
-  `precious`, `reserved`; a `precious` bitfield makes its register precious
-- **values**: `enum={[0]="off", "on"}`, `decode=f`, `encode=f`, `reset=`
-  (initial shadow value of `wo` registers), `expect=` (anchor), `doc=`
+- [Quickstart](#quickstart)
+- [Spec](#spec)
+    - [region](#region)
+    - [Registers](#registers)
+    - [bits](#bits)
+    - [str and bytes](#str-and-bytes)
+    - [Arrays](#arrays)
+    - [Templates](#templates)
+- [Attributes](#attributes)
+    - [access](#access)
+    - [precious](#precious)
+    - [volatile](#volatile)
+    - [endian](#endian)
+    - [expect](#expect)
+    - [enum, decode, encode](#enum-decode-encode)
+    - [reserved, doc](#reserved-doc)
+- [Objects](#objects)
+    - [Reading and writing](#reading-and-writing)
+    - [tolua and fromlua](#tolua-and-fromlua)
+    - [Methods](#methods)
+- [Backends](#backends)
+- [Functions](#functions)
+- [Tests](#tests)
+
+## Quickstart
 
 ```lua
 local ms = require("memspec")
 local region, u32, bits = ms.region, ms.u32, ms.bits
 
-local function uart_t(name, p)
-   return region(name) { count = p.count, stride = 0x1000,
-      u32 "rbr" { access = "ro", precious = true },
+-- a template is a plain Lua function
+local function uart(name, p)
+   return region(name) { at = p.at, count = p.count, stride = 0x1000,
+      u32 "rbr" { access = "ro", precious = true },   -- read pops the rx fifo
       u32 "ier" {
-         bits "erbfi" { 0 },
-         bits "mode"  { 5, 4, enum = { [0] = "off", "irq", "dma" } },
+         bits "rx"   { 0 },
+         bits "mode" { 5, 4, enum = { [0] = "off", "irq", "dma" } },
       },
-      u32 "lsr" { at = 0x14, access = "ro", bits "oe" { 1, precious = true } },
+      u32 "lsr" { at = 0x14, access = "ro",
+         bits "dr" { 0 },
+         bits "oe" { 1, precious = true },            -- cleared by reading
+      },
    }
 end
 
-local spec = region "soc" { uart_t("uart", { count = 4 }) }
+local spec = region "soc" {
+   u32 "chipid" { access = "ro",
+      bits "part" { 12, 27, expect = 0xb978 },        -- anchor
+      bits "rev"  { 28, 31 },
+   },
+   uart("uart", { at = 0x1000, count = 2 }),
+}
+
+local soc = ms.new(spec, ms.devmem("/dev/mem", 0x44e00000, spec.size))
 ```
+
+`ms.new` fails if an anchor does not match, e.g. with a wrong base address:
+
+```
+expect mismatch (wrong base or backend?):
+  soc.chipid.part: expected 0xb978, got 0x0
+```
+
+Index the object to read and assign to write:
+
+```lua
+> soc.uart[1].ier.mode
+dma
+> soc.uart[1].ier.mode = "irq"                  -- read-modify-write
+> soc.uart[0].ier = { rx = 1, mode = "dma" }    -- one write
+> soc.uart[1].ier()                             -- raw value
+17
+```
+
+Dump everything. Precious registers are skipped:
+
+```
+> soc:dump()
+soc
+  chipid                         = 0x2b978000
+    part                         = 0xb978
+    rev                          = 2
+  uart
+    [0]
+      rbr                        <precious, not read>
+      ier                        = 0x00000021
+        rx                       = 1
+        mode                     = dma (0x2)
+      lsr                        <precious, not read>
+    [1]
+      ...
+```
+
+Save the writable registers and restore them later:
+
+```lua
+local saved = soc:tolua{ access = "rw" }
+-- { uart = { [0] = { ier = { rx = 1, mode = "dma" } }, [1] = ... } }
+soc:fromlua(saved)
+```
+
+Show the layout, or generate a C struct with `soc:cstruct()`:
+
+```
+> soc:pp()
+soc                              0x000000 {0x2018}
+  chipid                         0x000000 u32      ro
+    part                                  [27:12]  expect=0xb978
+    rev                                   [31:28]
+  uart[2]                        0x001000 {0x18}   stride=0x1000
+    rbr                          0x001000 u32      ro precious
+    ier                          0x001004 u32
+      rx                                  [0]
+      mode                                [5:4]    enum
+    lsr                          0x001014 u32      ro precious
+      dr                                  [0]
+      oe                                  [1]      precious
+```
+
+More in [examples/](examples/): `regs.lua` (registers) and `eeprom.lua`.
+
+## Spec
+
+A spec is a tree of nodes. Every constructor takes a name, then a table of
+child nodes and attributes:
+
+```lua
+ms.u32 "ctrl" { access = "rw", bits "en" { 0 } }
+```
+
+A node without attributes can omit the table: `ms.u16 "version"`. Field names
+must be Lua identifiers and must not clash with a [method](#methods).
+
+### region
+
+A container. It is never read as a whole. Children are laid out one after the
+other unless `at` gives an explicit offset; gaps become padding.
+
+```lua
+local r = region "r" {
+   u8  "a",                  -- 0x00
+   u32 "b" { at = 0x10 },    -- 0x10
+   u16 "c",                  -- 0x14
+}
+r.size                       --> 0x16
+```
+
+- `at`: offset in the parent region, must not overlap the previous field
+- `size`: total size, at least the size of the content
+
+Fields are not aligned automatically.
+
+### Registers
+
+Registers are the unit of access: each is read or written in one access of its
+width.
+
+| Constructor               | Width | C type                   |
+|---------------------------|-------|--------------------------|
+| `u8`, `u16`, `u32`, `u64` | 1-8   | `uint8_t` ... `uint64_t` |
+| `s8`, `s16`, `s32`, `s64` | 1-8   | `int8_t` ... `int64_t`   |
+| `f32`, `f64`              | 4, 8  | `float`, `double`        |
+
+```lua
+ms.s16 "temp"                 -- 0xfff6 reads as -10
+ms.f32 "gain"
+```
+
+`u64` values above `2^63` read as negative Lua integers.
+
+### bits
+
+A bitfield inside a register: `bits "name" { lo [, hi] }`, in either order, so
+`{ 15, 8 }` can be copied from a datasheet `[15:8]`.
+
+```lua
+u32 "ctrl" {
+   bits "en"  { 0 },
+   bits "div" { 15, 8 },
+   bits "id"  { 16, 23, access = "ro" },
+}
+```
+
+Bits are numbered from the least significant bit. Bitfields must not overlap,
+bits not covered by any field are preserved on writes.
+
+### str and bytes
+
+Byte strings of fixed length, read and written byte by byte:
+
+```lua
+ms.str   "serial" { 16 },          -- NUL padded: reads "SN-42"
+ms.bytes "mac"    { 6 },           -- raw: "\0\17\34\51\68\85"
+```
+
+Writes pad with NUL, longer strings are an error.
+
+### Arrays
+
+`count` turns any node into an array, indexed from 0. `stride` is the distance
+between elements and defaults to the element size:
+
+```lua
+u32 "irq_mask" { count = 4 }                     -- 0x0, 0x4, 0x8, 0xc
+region "dma" { count = 8, stride = 0x40, ... }
+```
+
+```lua
+> #soc.uart
+2
+> soc.uart[1].ier.mode
+dma
+```
+
+### Templates
+
+Templates are plain Lua functions returning a node, parameters are function
+arguments. See `uart` in the [Quickstart](#quickstart).
+
+## Attributes
+
+| Attribute                  | Applies to          | Inherited | Default  | Meaning                    |
+|----------------------------|---------------------|-----------|----------|----------------------------|
+| `access`                   | all                 | yes       | `rw`     | `ro`, `rw` or `wo`         |
+| `precious`                 | all                 | yes       | `false`  | read only when requested   |
+| `volatile`                 | region, register    | yes       | `true`   | `false`: cache reads       |
+| `endian`                   | region, register    | yes       | `native` | `native`, `le` or `be`     |
+| `reserved`                 | all                 | yes       | `false`  | hidden in `tolua`, `dump`  |
+| `expect`                   | register, bits, str | no        |          | anchor value or predicate  |
+| `enum`                     | register, bits      | no        |          | integer to name mapping    |
+| `decode`, `encode`         | register, bits, str | no        |          | value conversion           |
+| `reset`                    | register            | no        | `0`      | initial `wo` shadow value  |
+| `at`, `count`, `stride`    | all but bits        | no        |          | layout                     |
+| `size`                     | region              | no        |          | region size                |
+| `doc`                      | all                 | no        |          | shown by `pp`              |
+
+Unknown attributes, wrongly typed values and extra positional values are
+errors.
+
+### access
+
+```lua
+u32 "status" { access = "ro" }    -- writes are an error
+u32 "txdata" { access = "wo" }    -- never read
+```
+
+- writing a `ro` register or bitfield is an error, so is reading a `wo` one
+- bitfield writes to a `wo` register start from the last written value, or
+  `reset`
+
+### precious
+
+For registers where reading has a side effect: clear on read, popping a FIFO.
+The name follows Linux `regmap`.
+
+```lua
+u32 "rbr" { access = "ro", precious = true }
+u32 "lsr" { bits "dr" { 0 }, bits "oe" { 1, precious = true } }
+```
+
+- a precious bitfield makes its whole register precious
+- `tolua` and `dump` skip precious registers unless called with
+  `{ precious = true }` or on the register itself
+- indexing reads it: `soc.uart[0].rbr` is an explicit request
+- a bitfield write needs a read-modify-write and is an error, unless all bits
+  are written at once
+
+### volatile
+
+By default every access reads the hardware. With `volatile = false`, the first
+read of a register is cached, and later field reads use the cache until
+`refresh()`. Writes update the cache.
+
+```lua
+u32 "cfg" { volatile = false, bits "en" { 0 }, bits "div" { 8, 15 } }
+```
+
+### endian
+
+Each backend has a byte order: devmem uses the host order, a buffer its own
+(default: host). A register is byte-swapped only if its `endian` differs from
+the backend's. `native`, the default, never swaps, which fits registers. Data
+with a fixed layout, such as an EEPROM, should give `le` or `be`:
+
+```lua
+region "board" { endian = "be",
+   ms.u16 "version",
+   ms.f32 "gain" { endian = "le" },
+}
+```
+
+Strings are never swapped.
+
+### expect
+
+An anchor: a value that must be found at this place, such as a SoC id or an
+EEPROM magic. `ms.new` checks all anchors and fails on a mismatch.
+
+```lua
+bits "part" { 12, 27, expect = 0xb978 }
+ms.str "magic" { 4, expect = "BRD1" }
+ms.u16 "version" { expect = function(v) return v >= 2 end }
+```
+
+- a literal matches the decoded value (enum name, string) or the raw value
+- `ms.new(spec, be, base, { verify = false })` skips the check, e.g. to
+  initialize a blank EEPROM; `o:verify()` checks later
+- not allowed on precious or `wo` fields
+
+### enum, decode, encode
+
+```lua
+bits "mode" { 5, 4, enum = { [0] = "off", "irq", "dma" } }
+ms.u16 "mv" { decode = function(v) return v / 1000 end,
+              encode = function(v) return math.floor(v * 1000 + 0.5) end }
+```
+
+- `enum` maps integers to names; reads return the name, writes accept the name
+  or the number; values without a name read as numbers
+- `decode` converts read values, `encode` written ones
+- `tolua{ raw = true }` skips both
+
+### reserved, doc
+
+`reserved` fields are part of the layout but hidden in `tolua` and `dump`
+unless `{ reserved = true }`. `doc` is a string shown by `pp`.
 
 ## Objects
 
-```lua
-local soc = ms.new(spec, ms.devmem("/dev/mem", 0x44e09000, spec.size))
--- or ms.new(spec, devmem.new(...)), ms.new(spec, ms.buffer(str))
+`ms.new(spec, backend [, base [, opts]])` returns an object for the spec at
+`base` (default 0). Containers and registers with bitfields are objects, plain
+registers and bitfields are values.
 
-soc.uart[2].ier.mode              --> "dma", reads ier once
-soc.uart[2].ier.mode = "irq"      -- read-modify-write
-soc.uart[2].ier()                 --> 0x21, raw value
-soc.uart[2].ier(0)                -- raw write
-soc.uart[2].ier = { mode = "dma", erbfi = 1 }   -- one write
-soc:lookup("uart[2].ier.mode")    -- path read, lookup(path, v) writes
-for name, info in pairs(soc.uart[2]) do ... end -- names and attributes, no reads
-```
+### Reading and writing
 
-Methods (their names are reserved as field names): `tolua`, `fromlua`,
-`dump`, `pp`, `cstruct`, `fields`, `lookup`, `refresh`, `verify`.
+| Expression                     | Effect                                   |
+|--------------------------------|------------------------------------------|
+| `o.uart[1].ier.mode`           | read the register once, return the field |
+| `o.uart[1].ier.mode = "irq"`   | read-modify-write                        |
+| `o.uart[1].ier()`              | raw register value                       |
+| `o.uart[1].ier(0x21)`          | raw write                                |
+| `o.uart[1].ier = { rx = 1 }`   | write fields, one access                 |
+| `o.uart = { [0] = {...} }`     | write a subtree, in spec order           |
+| `o:lookup("uart[1].ier.mode")` | read by path, `lookup(path, v)` writes   |
+| `#o.uart`                      | array length                             |
+| `pairs(o.uart[1])`             | names and attributes, no memory access   |
 
-## Anchors
+Unknown fields, out of range indices and values that do not fit are errors.
 
-`expect=` on a register, bitfield, `str` or `bytes` names a value that must be
-found there, e.g. a SoC id or an EEPROM magic. `ms.new` checks all anchors (in
-every array element) and fails if one does not match, which catches a wrong
-base address, device or spec before anything else is read or written.
+### tolua and fromlua
 
-```lua
-u32 "chipid" { access = "ro",
-   bits "part" { 12, 27, expect = 0xb978 },  -- anchor the part, any revision
-   bits "rev"  { 28, 31 },
-}
-str "magic" { 4, expect = "BRD1" }
-u16 "version" { expect = function(v) return v >= 2 end }
-```
-
-- a literal matches the decoded (enum name, string) or the raw value, a
-  function is a predicate
-- `ms.new(spec, be, base, { verify = false })` skips the check, e.g. to
-  initialize a blank EEPROM; `o:verify()` returns `ok, mismatches` later
-- `expect` on a precious or write-only field is an error, it cannot be checked
-- `dump` marks mismatches with `(expected X)`, `pp` and `cstruct` show anchors
-
-## Reading and writing everything
+`o:tolua([opts])` reads a subtree into a Lua table, `o:fromlua(t)` writes one
+back:
 
 ```lua
-local t = soc:tolua()                    -- nested table, arrays keyed 0..n-1
-local rw = soc:tolua{ access = "rw" }    -- only rw fields
-soc:fromlua(rw)                          -- write back, in spec order
-soc:dump()                               -- same traversal, printed
+local t = soc:tolua()                    -- arrays are indexed from 0
+soc:fromlua(soc:tolua{ access = "rw" })  -- save and restore
+soc.uart[0].ier:fromlua(0x21)            -- integer: raw register write
 ```
 
-`tolua` and `dump` options:
+| Option            | Effect                                           |
+|-------------------|--------------------------------------------------|
+| `access = "rw"`   | only fields with this access                     |
+| `filter = f`      | keep a field if `f(spec, env)`, `env` holds the inherited attributes |
+| `precious = true` | also read precious registers                     |
+| `reserved = true` | include reserved fields                          |
+| `raw = true`      | no `enum` and `decode` conversion                |
 
-- `access="rw"`: only fields with this access
-- `filter=function(spec, env)`: per leaf (bitfield or scalar register), `env`
-  holds the effective access, precious, reserved, endian and volatile
-- `precious=true`: also read precious registers
-- `reserved=true`: include reserved fields
-- `raw=true`: skip `enum` and `decode`
+`dump` takes the same options. `fromlua` fails on unknown or `ro` fields: use
+`tolua{ access = "rw" }` for tables to write back.
 
-## Endianness
+### Methods
 
-Each backend has a byte order: `ms.devmem` and `ms.mmap` use the host order,
-`ms.buffer(s [, endian])` uses `endian` (default: host order). A field is
-byte-swapped only if its `endian` differs from the backend's. The default
-`native` never swaps, which fits registers. Use an explicit `le` or `be` for
-data with a fixed layout such as EEPROM contents. A memory dump of a big-endian
-target is read with `ms.buffer(img, "be")`.
+| Method                 | Description                                         |
+|------------------------|-----------------------------------------------------|
+| `o:tolua([opts])`      | read into a Lua table                               |
+| `o:fromlua(t)`         | write a Lua table or value                          |
+| `o:dump([opts])`       | print values                                        |
+| `o:pp()`               | print the structure with offsets                    |
+| `o:cstruct()`          | return a C struct                                   |
+| `o:fields()`           | iterator over names and attributes, also `pairs(o)` |
+| `o:lookup(path [, v])` | read or write by path                               |
+| `o:verify()`           | check `expect` anchors, returns `ok, mismatches`    |
+| `o:refresh()`          | drop cached values of non-volatile registers        |
 
+## Backends
+
+```lua
+ms.devmem("/dev/mem", 0x44e00000, size)    -- mmap via lua-devmem
+ms.new(spec, devmem.new(file, off, len))   -- a devmem mapping is wrapped
+ms.buffer(str [, "le" | "be"])             -- string, be:tostring() for result
 ```
- field endian      backend endian            swap?
- ------------      --------------            -----
- native (default)  devmem/mmap: host         never
- le / be           buffer: le/be (host)      only if they differ
-```
 
-Bits are numbered from the least significant bit of the swapped value. Strings
-and bytes are never swapped.
+A custom backend is a table with `read(self, off, width)`, `write(self, off,
+width, value)` and optionally `endian` (default: host).
 
-## Rules
+## Functions
 
-- **precious**: `tolua` and `dump` skip precious registers (`<precious, not
-  read>`) unless `precious=true` is given, or the method is called on the
-  register itself. Indexing a field always reads it. A bitfield write to a
-  precious register is an error unless all of its bits are written, since the
-  read-modify-write would read it.
-- **wo**: never read; bitfield writes use the last written value, or `reset`.
-- **ro**: writes are an error, so `fromlua(tolua())` fails if ro fields are
-  included; use `tolua{ access = "rw" }`.
-- **volatile=false**: the first read of a register is cached, field reads use
-  the cache until `refresh()`.
+| Function                             | Description                                |
+|--------------------------------------|--------------------------------------------|
+| `ms.new(spec, be [, base [, opts]])` | object, `{ verify = false }` skips anchors |
+| `ms.buffer(str [, endian])`          | string buffer backend                      |
+| `ms.devmem(file, off, len)`          | devmem backend                             |
+| `ms.mmap(m)`                         | wrap a devmem mapping                      |
+| `ms.pp(x)`, `ms.pps(x)`              | print or return the structure              |
+| `ms.dumps(o [, opts])`               | return what `o:dump()` prints              |
+| `ms.cstruct(x)`                      | C struct of a spec or object               |
+| `ms.host_endian`                     | `"le"` or `"be"`                           |
+
+`cstruct` bitfield order is that of GCC on a little-endian host.
 
 ## Tests
 
-Needs [luaunit](https://github.com/bluebird75/luaunit) (`apt install
-lua-unit`), devmem tests are skipped unless `devmem` can be loaded:
+Requires [luaunit](https://github.com/bluebird75/luaunit) (`apt install
+lua-unit`). The devmem tests are skipped unless `devmem` can be loaded:
 
+```sh
+$ lua test/test.lua
+$ LUA_CPATH="<devmem-builddir>/?.so" lua test/test.lua -v
 ```
-lua test/test.lua
-LUA_CPATH=<devmem-builddir>/?.so lua test/test.lua -v
-```
-
-## Limits
-
-- `cstruct` bitfield order is that of GCC on a little-endian host
-- `cstruct` pads arrays with a stride to `count * stride`, so a region ending
-  in such an array is larger in C than its memspec size
