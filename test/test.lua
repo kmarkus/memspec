@@ -179,7 +179,8 @@ function TestSpec:test_errors()
       { 'bits on a float', function() return f32 'x' { bits 'a' { 0 } } end },
       { 'expected {lo [, hi]}', function() return bits 'a' {} end },
       { 'expected {lo [, hi]}', function() return bits 'a' { -1 } end },
-      { 'expected {length}', function() return str 's' {} end },
+      { 'r.s: needs a length outside of a tlv', function() return region 'r' { str 's' {} } end },
+      { 'r.s: needs a length outside of a tlv', function() return region 'r' { str 's' } end },
       { 'expected {length}', function() return bytes 'b' { 0 } end },
       { 'overlaps previous', function() return region 'r' { u32 'a' {}, u32 'b' { at = 2 } } end },
       { "duplicate field 'a'", function() return region 'r' { u32 'a' {}, u8 'a' {} } end },
@@ -919,6 +920,187 @@ int main(void) { return 0; }
 end
 
 ------------------------------------------------------------------------
+TestTLV = {}
+
+local function tlv(tag, v) return string.char(tag, #v) .. v end
+local MAC = '\0\17\34\51\68\85'
+local function macfmt(v) return (v:gsub('.', function(c) return ('%02x:'):format(c:byte()) end):sub(1, -2)) end
+
+local function onie_recs()
+   return tlv(0x21, 'SW-42') .. tlv(0x23, 'SN123') .. tlv(0x24, MAC) .. tlv(0x2a, '\0\8')
+      .. tlv(0xfd, '\0\0\1\2') .. tlv(0xfd, '\0\0\3') .. tlv(0x99, '\1\2') .. tlv(0xfe, '\1\2\3\4')
+end
+
+local function onie_img(total)
+   local recs = onie_recs()
+   return 'TlvInfo\0' .. '\1' .. string.pack('>I2', total or #recs) .. recs .. '\255\255\255'
+end
+
+local function onie_spec(size, extra)
+   local t = { tag = 'u8', len = 'u8', size = size or 'total',
+      [0x21] = str 'product',
+      [0x22] = str 'part',
+      [0x23] = str 'serial',
+      [0x24] = bytes 'mac' { 6, decode = macfmt },
+      [0x2a] = u16 'num_macs',
+      [0xfd] = bytes 'vendor',
+      [0xfe] = u32 'crc',
+   }
+   for k, v in pairs(extra or {}) do t[k] = v end
+   return region 'eeprom' { endian = 'be',
+      str 'magic' { 8, expect = 'TlvInfo' },
+      u8 'version',
+      u16 'total',
+      ms.tlv 'tlvs' (t),
+   }
+end
+
+function TestTLV:test_read()
+   local o = obj(onie_spec(), onie_img())
+   lu.assertEquals(o.tlvs.product, 'SW-42')
+   lu.assertEquals(o.tlvs.serial, 'SN123')
+   lu.assertEquals(o.tlvs.mac, '00:11:22:33:44:55')
+   lu.assertEquals(o.tlvs.num_macs, 8)
+   lu.assertEquals(o.tlvs.crc, 0x01020304)
+   lu.assertEquals(o.tlvs.vendor, '\0\0\1\2')	-- first of two
+   lu.assertNil(o.tlvs.part)				-- optional, missing
+   lu.assertEquals(o.tlvs[0x99], '\1\2')		-- unknown tag: raw bytes
+   lu.assertEquals(o.tlvs[0x21], 'SW-42')
+   lu.assertNil(o.tlvs[0x55])
+   lu.assertEquals(o:lookup('tlvs.serial'), 'SN123')
+   lu.assertErrorMsgContains("eeprom.tlvs: no field 'nope'", function() return o.tlvs.nope end)
+   lu.assertEquals(tostring(o.tlvs), 'memspec tlv eeprom.tlvs @0xb')
+end
+
+function TestTLV:test_tolua_and_dump()
+   local o = obj(onie_spec(), onie_img())
+   lu.assertEquals(o:tolua().tlvs, {
+      product = 'SW-42', serial = 'SN123', mac = '00:11:22:33:44:55', num_macs = 8,
+      vendor = { '\0\0\1\2', '\0\0\3' }, [0x99] = '\1\2', crc = 0x01020304,
+   })
+   local d = ms.dumps(o.tlvs)
+   lu.assertStrContains(d, 'product%s+= "SW%-42"', true)
+   lu.assertStrContains(d, '%[0x99%]%s+= 0102', true)
+   lu.assertStrContains(d, 'num_macs%s+= 0x0008', true)
+   lu.assertEquals(o:tolua{ filter = function(sp) return sp.name == 'serial' end }, { tlvs = { serial = 'SN123' } })
+end
+
+function TestTLV:test_writes()
+   local o, be = obj(onie_spec(), onie_img())
+   o.tlvs.serial = 'SN999'
+   lu.assertEquals(o.tlvs.serial, 'SN999')
+   o.tlvs.num_macs = 16
+   lu.assertEquals(o.tlvs.num_macs, 16)
+   o.tlvs[0x99] = '\9\9'
+   lu.assertEquals(o.tlvs[0x99], '\9\9')
+   o.tlvs = { serial = 'SN777', num_macs = 4 }
+   lu.assertEquals({ o.tlvs.serial, o.tlvs.num_macs }, { 'SN777', 4 })
+   lu.assertEquals(#be:tostring(), #onie_img())
+   lu.assertErrorMsgContains('eeprom.tlvs.serial: expected a string of 5 bytes, resizing records is not supported',
+			     function() o.tlvs.serial = 'SN1' end)
+   lu.assertErrorMsgContains('eeprom.tlvs.part: no such record, adding records is not supported',
+			     function() o.tlvs.part = 'x' end)
+   lu.assertErrorMsgContains("no field 'nope'", function() o.tlvs = { nope = 1 } end)
+   lu.assertErrorMsgContains('expected a table', function() o.tlvs:fromlua(1) end)
+end
+
+function TestTLV:test_record_length_mismatch()
+   local o = obj(onie_spec(nil, { [0x2a] = u32 'num_macs' }), onie_img())
+   lu.assertErrorMsgContains('eeprom.tlvs.num_macs: record length 2, expected 4', function() return o.tlvs.num_macs end)
+   lu.assertStrContains(ms.dumps(o), 'num_macs%s+<record length 2, expected 4>', true)
+   lu.assertNil(o:tolua().tlvs.num_macs)
+end
+
+function TestTLV:test_extent()
+   local n = #onie_recs()
+   lu.assertErrorMsgContains('record 0xff at 0x', function() obj(onie_spec(), onie_img(n + 3)):tolua() end)
+   lu.assertErrorMsgContains('truncated record header', function() obj(onie_spec(), onie_img(n + 1)):tolua() end)
+   local o = obj(onie_spec(nil, { stop = 0xff }), onie_img(n + 3))
+   lu.assertEquals(o.tlvs.crc, 0x01020304)
+   o = obj(onie_spec(function(p) return p.total end), onie_img())
+   lu.assertEquals(o.tlvs.product, 'SW-42')
+   o = obj(onie_spec(function() return 'x' end), onie_img())
+   lu.assertErrorMsgContains('eeprom.tlvs: size x is not a non-negative integer', function() return o.tlvs end)
+   o = obj(onie_spec(n + 3, { stop = { 0, 0xff } }), onie_img())
+   lu.assertEquals(o.tlvs.crc, 0x01020304)
+end
+
+function TestTLV:test_wide_headers_and_top_level()
+   local spec = ms.tlv 't' { tag = 'u16', len = 'u16', size = 9, endian = 'be',
+			     [0x1234] = u8 'a', [7] = str 's' }
+   local o = ms.new(spec, buf('\x12\x34\0\1\9' .. '\0\7\0\0'))
+   lu.assertEquals(o.a, 9)
+   lu.assertEquals(o.s, '')
+   lu.assertErrorMsgContains('tlv with a runtime size needs an enclosing region',
+			     function() ms.new(ms.tlv 't' { tag = 'u8', len = 'u8', size = 'x', [1] = u8 'a' }, buf('')) end)
+end
+
+function TestTLV:test_attributes()
+   local spec = region 'r' { u8 'n', ms.tlv 't' { tag = 'u8', len = 'u8', size = 'n', precious = true, [1] = u8 'a' } }
+   local o = obj(spec, '\3\1\1\5')
+   lu.assertStrContains(ms.dumps(o), 't%s+<precious, not read>', true)
+   lu.assertNil(o:tolua().t)
+   lu.assertEquals(o:tolua{ precious = true }.t, { a = 5 })
+   lu.assertEquals(o.t.a, 5)
+   local names = {}
+   for name, info in pairs(obj(onie_spec(), onie_img()).tlvs) do names[#names + 1] = name .. ':' .. info.tag end
+   lu.assertEquals(names, { 'product:33', 'part:34', 'serial:35', 'mac:36', 'num_macs:42', 'vendor:253', 'crc:254' })
+end
+
+function TestTLV:test_spec_errors()
+   local function t(extra)
+      local a = { tag = 'u8', len = 'u8', size = 8, [1] = u8 'a' }
+      for k, v in pairs(extra) do
+	 if v == false then a[k] = nil else a[k] = v end	-- false removes
+      end
+      return function() return ms.tlv 'x' (a) end
+   end
+   local cases = {
+      { "missing 'tag'", t({ tag = false }) },
+      { 'tag must be u8, u16 or u32, got u64', t({ tag = 'u64' }) },
+      { 'len must be u8, u16 or u32', t({ len = 'x' }) },
+      { 'size must be a non-negative integer, a path or a function', t({ size = true }) },
+      { 'stop must be an integer or a list of integers', t({ stop = 'x' }) },
+      { "unknown attribute 'count'", t({ count = 2 }) },
+      { 'tag 0x100 does not fit u8', t({ [0x100] = u8 'b' }) },
+      { 'x.b: records must be registers, strings or regions', t({ [2] = bits 'b' { 0 } }) },
+      { 'x.b: records must be registers, strings or regions', t({ [2] = ms.tlv 'b' { tag = 'u8', len = 'u8', size = 1 } }) },
+      { 'x.b: expect inside a tlv', t({ [2] = u8 'b' { expect = 1 } }) },
+      { "duplicate record name 'a'", t({ [2] = u16 'a' }) },
+      { "field name 'dump' clashes with a method", t({ [2] = u16 'dump' }) },
+      { "r.x: size 'n': no field 'n'", function()
+	 return region 'r' { ms.tlv 'x' { tag = 'u8', len = 'u8', size = 'n', [1] = u8 'a' } } end },
+      { "r.y: follows 'x' whose size is only known at runtime", function()
+	 return region 'r' { u8 'n', ms.tlv 'x' { tag = 'u8', len = 'u8', size = 'n', [1] = u8 'a' }, u8 'y' } end },
+      { 'array of a variable size', function()
+	 return region 'r' { count = 2, u8 'n', ms.tlv 'x' { tag = 'u8', len = 'u8', size = 'n', [1] = u8 'a' } } end },
+      { 'variant without fixed size', function()
+	 return ms.switch 's' { on = 'k', [1] = str 'v' } end },
+   }
+   for _, c in ipairs(cases) do lu.assertErrorMsgContains(c[1], c[2]) end
+   -- a region with a runtime-sized tlv inherits it: nothing may follow
+   lu.assertErrorMsgContains("follows 'inner'", function()
+      return region 'r' { region 'inner' { u8 'n', ms.tlv 'x' { tag = 'u8', len = 'u8', size = 'n', [1] = u8 'a' } }, u8 'z' } end)
+end
+
+function TestTLV:test_pp_and_cstruct()
+   local pp = ms.pps(onie_spec())
+   lu.assertStrContains(pp, 'tlvs%s+0x00000b {%?}%s+tag=u8 len=u8 size=total', true)
+   lu.assertStrContains(pp, 'tag 0x21: product%s+%-%s+str', true)
+   lu.assertStrContains(pp, 'tag 0x24: mac%s+%-%s+bytes%[6%]', true)
+   local c = ms.cstruct(onie_spec())
+   lu.assertStrContains(c, 'struct __attribute__((packed)) eeprom {')
+   lu.assertStrContains(c, 'uint8_t tlvs[];')
+   lu.skipIf(not CC, 'no C compiler')
+   local ok, msg = compile(c .. [[
+_Static_assert(offsetof(struct eeprom, total) == 9, "total");
+_Static_assert(offsetof(struct eeprom, tlvs) == 11, "tlvs");
+int main(void) { return 0; }
+]])
+   lu.assertTrue(ok, msg)
+end
+
+------------------------------------------------------------------------
 TestWrite = {}
 
 function TestWrite:test_scalars()
@@ -1420,6 +1602,21 @@ function TestCStruct:test_text()
    }, '\n') .. '\n')
    lu.assertEquals(ms.cstruct(u16 'x' {}), 'uint16_t x;\n')
    lu.assertEquals(ms.cstruct(str 's' { 4, count = 2 }), 'char s[2][4];\n')
+end
+
+function TestCStruct:test_packed_only_when_misaligned()
+   lu.assertNotStrContains(ms.cstruct(soc_spec()), 'packed')
+   local c = ms.cstruct(region 'p' { u8 'a', u16 'b', region 'in' { u8 'x', u32 'y' } })
+   lu.assertStrContains(c, 'struct __attribute__((packed)) p {')
+   lu.assertStrContains(c, 'struct __attribute__((packed)) {')
+   lu.skipIf(not CC, 'no C compiler')
+   local ok, msg = compile(c .. [[
+_Static_assert(offsetof(struct p, b) == 1, "b");
+_Static_assert(offsetof(struct p, in.y) == 4, "y");
+_Static_assert(sizeof(struct p) == 8, "size");
+int main(void) { return 0; }
+]])
+   lu.assertTrue(ok, msg)
 end
 
 function TestCStruct:test_padding_error()

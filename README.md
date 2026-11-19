@@ -28,6 +28,7 @@ as CPU registers or EEPROM contents, and to read and write them:
     - [`str` and `bytes`](#str-and-bytes)
     - [Arrays](#arrays)
     - [`switch`](#switch)
+    - [`tlv`](#tlv)
     - [Templates](#templates)
 - [Attributes](#attributes)
     - [`access`](#access)
@@ -142,7 +143,8 @@ soc                              0x000000 {0x2018}
       oe                                  [1]      precious
 ```
 
-More in [examples/](examples/): `regs.lua` (registers) and `eeprom.lua`.
+More in [examples/](examples/): `regs.lua` (registers), `eeprom.lua` and
+`onie.lua` (TLV).
 
 ## Spec
 
@@ -270,6 +272,50 @@ SN-42
 - a value without a variant and without `default` is an error on access, a
   mismatch for `ms.new` and `verify`, and `<no variant for version=0x3>` in
   `dump`
+
+### `tlv`
+
+Type-length-value records: a list of records, each a tag (what it is), a
+length and the value. Records can be missing, in any order or repeated, so
+their offsets are found by scanning. Used e.g. by ONIE TlvInfo EEPROMs:
+
+```lua
+region "eeprom" { endian = "be",
+   str "magic" { 8, expect = "TlvInfo" },
+   u8  "version",
+   u16 "total",                          -- bytes of records that follow
+   ms.tlv "tlvs" { tag = "u8", len = "u8", size = "total",
+      [0x21] = str "product",            -- no length: taken from the record
+      [0x23] = str "serial",
+      [0x24] = bytes "mac" { 6 },
+      [0x2a] = u16 "num_macs",
+      [0xfe] = u32 "crc",
+   },
+}
+```
+
+```
+> ee.tlvs:dump()
+tlvs
+  product                        = "SW-42"
+  serial                         = "SN123"
+  mac                            = 001122334455
+  num_macs                       = 0x0008
+  [0x99]                         = 0102
+  crc                            = 0xdeadbeef
+```
+
+- `tag`, `len`: `u8`, `u16` or `u32`
+- `size`: the extent in bytes, an integer, the path of an earlier field or
+  `function(parent)`; a runtime size must be the last field of its region
+- `stop`: tag or list of tags that end the list early, e.g. `0xff` for erased
+  memory
+- `str` and `bytes` without a length take it from the record, other records
+  must match their size
+- a missing record reads as `nil`, unknown tags are raw bytes under their
+  number (`ee.tlvs[0x99]`), repeated records are a list in `tolua`
+- writes keep the record length, adding, removing or resizing records is not
+  supported
 
 ### Templates
 
@@ -515,7 +561,8 @@ width, value)` and optionally `endian` (default: host).
 | `ms.cstruct(x)`                      | C struct of a spec or object               |
 | `ms.host_endian`                     | `"le"` or `"be"`                           |
 
-`cstruct` bitfield order is that of GCC on a little-endian host.
+`cstruct` bitfield order is that of GCC on a little-endian host. Specs with
+misaligned fields get `__attribute__((packed))` structs to keep the offsets.
 
 ## Tests
 
