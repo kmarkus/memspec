@@ -216,7 +216,7 @@ end
 
 function TestSpec:test_method_names_reserved()
    for _, m in ipairs({ 'tolua', 'fromlua', 'dump', 'pp', 'cstruct', 'fields',
-			'lookup', 'refresh' }) do
+			'lookup', 'refresh', 'verify' }) do
       lu.assertErrorMsgContains('clashes with a method', function() return u8(m) {} end)
       lu.assertErrorMsgContains('clashes with a method', function() return bits(m) { 0 } end)
    end
@@ -445,6 +445,132 @@ function TestEndian:test_pp_shows_explicit_only()
    local s = ms.pps(region 'r' { u16 'a' { endian = 'native' }, u16 'b' { endian = 'be' } })
    lu.assertStrContains(s, 'a                              0x000000 u16\n')
    lu.assertStrContains(s, 'b                              0x000002 u16      be')
+end
+
+------------------------------------------------------------------------
+TestExpect = {}
+
+local function chip_spec(part)
+   return region 'soc' {
+      u32 'chipid' { access = 'ro',
+	 bits 'part' { 12, 27, expect = part or 0xb978 },
+	 bits 'rev' { 28, 31 },
+      },
+      u32 'ctrl' { count = 2,
+	 bits 'mode' { 0, 1, enum = { [0] = 'off', 'on' }, expect = 'on' },
+      },
+      u32 'data',
+   }
+end
+
+local function chip_mem(id, m0, m1)
+   return string.pack('<I4I4I4I4', id or 0x2b978000, m0 or 1, m1 or 1, 0)
+end
+
+function TestExpect:test_spec()
+   lu.assertTrue(chip_spec()._hasexpect)
+   lu.assertNil(region 'r' { u8 'a' }._hasexpect)
+   local cases = {
+      { 'x: expect on a precious or write-only register', function() return u32 'x' { precious = true, expect = 1 } end },
+      { 'x: expect on a precious or write-only register', function() return u32 'x' { access = 'wo', expect = 1 } end },
+      { 'x: expect on a precious or write-only register', function()
+	 return u32 'x' { bits 'a' { 0, expect = 1 }, bits 'b' { 1, precious = true } } end },
+      { 'x.a: expect on a write-only field', function() return u32 'x' { bits 'a' { 0, access = 'wo', expect = 1 } } end },
+      { 's: expect on a precious or write-only field', function() return str 's' { 4, precious = true, expect = 'a' } end },
+      { 'expect must be a number, string or function, got true', function() return u8 'x' { expect = true } end },
+      { "unknown attribute 'expect'", function() return region 'r' { expect = 1, u8 'a' } end },
+   }
+   for _, c in ipairs(cases) do lu.assertErrorMsgContains(c[1], c[2]) end
+end
+
+function TestExpect:test_new_passes_and_reads_only_anchors()
+   local be = logged(chip_mem())
+   local o = ms.new(chip_spec(), be)
+   lu.assertEquals(be.log, { 'r@0', 'r@4', 'r@8' })
+   lu.assertEquals(o.chipid.rev, 2)
+   lu.assertEquals({ o:verify() }, { true, {} })
+end
+
+function TestExpect:test_new_fails_with_all_mismatches()
+   local ok, err = pcall(ms.new, chip_spec(), buf(chip_mem(0, 1, 0)))
+   lu.assertFalse(ok)
+   lu.assertStrContains(err, 'expect mismatch (wrong base or backend?)')
+   lu.assertStrContains(err, 'soc.chipid.part: expected 0xb978, got 0x0')
+   lu.assertStrContains(err, 'soc.ctrl[1].mode: expected "on", got "off"')
+   lu.assertNotStrContains(err, 'ctrl[0]')
+end
+
+function TestExpect:test_wrong_base()
+   lu.assertErrorMsgContains('expect mismatch', function() ms.new(chip_spec(), buf(chip_mem() .. zeros(4)), 4) end)
+   lu.assertEquals(ms.new(chip_spec(), buf(zeros(4) .. chip_mem()), 4).chipid.rev, 2)
+end
+
+function TestExpect:test_verify_false_and_later_verify()
+   local be = logged(zeros(16))
+   local o = ms.new(chip_spec(), be, 0, { verify = false })
+   lu.assertEquals(be.log, {})
+   local ok, errs = o:verify()
+   lu.assertFalse(ok)
+   lu.assertEquals(#errs, 3)
+   o.ctrl = { [0] = { mode = 'on' }, [1] = { mode = 'on' } }
+   lu.assertEquals(#select(2, o:verify()), 1)
+   lu.assertEquals({ o.ctrl:verify() }, { true, {} })	-- subtree
+   lu.assertEquals({ o.ctrl[1]:verify() }, { true, {} })
+   lu.assertFalse((o.chipid:verify()))
+end
+
+function TestExpect:test_new_option_errors()
+   lu.assertErrorMsgContains("unknown option 'verfy'", function() ms.new(chip_spec(), buf(chip_mem()), 0, { verfy = false }) end)
+   lu.assertErrorMsgContains('options must be a table', function() ms.new(chip_spec(), buf(chip_mem()), 0, false) end)
+end
+
+function TestExpect:test_literal_matches_raw_or_decoded()
+   local spec = function(e) return u32 'r' { bits 'm' { 0, 1, enum = { [0] = 'off', 'on' }, expect = e } } end
+   lu.assertTrue((ms.new(spec('on'), buf(string.pack('<I4', 1))):verify()))
+   lu.assertTrue((ms.new(spec(1), buf(string.pack('<I4', 1))):verify()))
+   lu.assertErrorMsgContains('expected 0x2, got "on"', function() ms.new(spec(2), buf(string.pack('<I4', 1))) end)
+end
+
+function TestExpect:test_scalars_strings_functions()
+   local spec = region 'ee' { endian = 'be',
+      str 'magic' { 4, expect = 'BRD1' },
+      u16 'version' { expect = function(v) return v >= 2 end },
+      s8 't' { expect = -1 },
+      f32 'g' { expect = 1.5 },
+   }
+   local good = 'BRD1' .. string.pack('>I2i1>f', 3, -1, 1.5)
+   lu.assertNotNil(ms.new(spec, buf(good)))
+   local ok, err = pcall(ms.new, spec, buf('\255\255\255\255' .. string.pack('>I2i1>f', 1, 0, 0)))
+   lu.assertFalse(ok)
+   lu.assertStrContains(err, 'ee.magic: expected "BRD1", got "\255\255\255\255"')
+   lu.assertStrContains(err, 'ee.version: expected check function, got 0x1')
+   lu.assertStrContains(err, 'ee.t: expected -1, got 0x0')
+   lu.assertStrContains(err, 'ee.g: expected 1.5, got 0.0')
+end
+
+function TestExpect:test_inherited_precious_reported()
+   local spec = region 'r' { precious = true, u32 'id' { expect = 1 } }
+   lu.assertErrorMsgContains('r.id: expect on a precious or write-only register',
+			     function() ms.new(spec, buf(string.pack('<I4', 1))) end)
+end
+
+function TestExpect:test_blank_eeprom_init()
+   local be = buf(string.rep('\255', 4))
+   local o = ms.new(region 'ee' { str 'magic' { 4, expect = 'BRD1' } }, be, 0, { verify = false })
+   o.magic = 'BRD1'
+   lu.assertTrue((o:verify()))
+   lu.assertNotNil(ms.new(region 'ee' { str 'magic' { 4, expect = 'BRD1' } }, be))
+end
+
+function TestExpect:test_dump_and_pp()
+   local o = ms.new(chip_spec(), buf(chip_mem(nil, 1, 0)), 0, { verify = false })
+   local d = ms.dumps(o)
+   lu.assertStrContains(d, 'part                         = 0xb978\n')
+   lu.assertStrContains(d, 'mode%s+= off %(0x0%) %(expected "on"%)', true)
+   local pp = ms.pps(chip_spec())
+   lu.assertStrContains(pp, 'part                                  [27:12]  expect=0xb978')
+   lu.assertStrContains(pp, 'mode                                  [1:0]    enum expect="on"')
+   lu.assertStrContains(ms.cstruct(chip_spec()), 'uint32_t part:16;\t/* expect=0xb978 */')
 end
 
 ------------------------------------------------------------------------

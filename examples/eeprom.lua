@@ -9,8 +9,8 @@ local function mac(s)
 end
 
 local spec = ms.region 'board_info' { endian = 'be',
-   ms.str 'magic' { 4 },
-   ms.u16 'version',
+   ms.str 'magic' { 4, expect = 'BRD1' },
+   ms.u16 'version' { expect = function(v) return v >= 1 end },
    ms.str 'serial' { 16 },
    ms.bytes 'mac' { 6, decode = mac },
    ms.u32 'crc',

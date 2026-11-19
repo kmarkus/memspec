@@ -34,10 +34,10 @@ local ATTRS = {
    region = set('at', 'count', 'stride', 'size', 'volatile', 'endian',
 		table.unpack(COMMON)),
    unit = set('at', 'count', 'stride', 'volatile', 'endian', 'enum',
-	      'decode', 'encode', 'reset', table.unpack(COMMON)),
-   bytes = set('at', 'count', 'stride', 'decode', 'encode',
+	      'decode', 'encode', 'reset', 'expect', table.unpack(COMMON)),
+   bytes = set('at', 'count', 'stride', 'decode', 'encode', 'expect',
 	       table.unpack(COMMON)),
-   bits = set('enum', 'decode', 'encode', table.unpack(COMMON)),
+   bits = set('enum', 'decode', 'encode', 'expect', table.unpack(COMMON)),
 }
 
 -- attribute value checks
@@ -58,6 +58,8 @@ local VCHECK = {
    enum = { is('table'), 'a table' },
    decode = { is('function'), 'a function' },
    encode = { is('function'), 'a function' },
+   expect = { function(v) return set('number', 'string', 'function')[type(v)] end,
+	      'a number, string or function' },
 }
 
 local function mask(n) return n >= 64 and -1 or (1 << n) - 1 end
@@ -171,6 +173,7 @@ function M.region(name)
 	    error(fmt("%s.%s: at=0x%x overlaps previous field (next free 0x%x)",
 		      name, c.name, off, pos), 2)
 	 end
+	 if c._hasexpect then n._hasexpect = true end
 	 local e = { spec = c, off = off }
 	 n.fields[#n.fields + 1] = e
 	 n.byname[c.name] = e
@@ -216,6 +219,16 @@ local function unit(typ)
 	    n.bits[#n.bits + 1] = c
 	    n.byname[c.name] = c
 	    if c.precious then n._bprecious = true end
+	    if c.expect ~= nil then
+	       if c.access == 'wo' then
+		  error(fmt("%s.%s: expect on a write-only field", name, c.name), 2)
+	       end
+	       n._hasexpect = true
+	    end
+	 end
+	 if n.expect ~= nil then n._hasexpect = true end
+	 if n._hasexpect and (n.precious or n._bprecious or n.access == 'wo') then
+	    error(fmt("%s: expect on a precious or write-only register", name), 2)
 	 end
 	 finish_count(n)
 	 return n
@@ -234,6 +247,12 @@ local function bytes(typ)
 	    error(fmt("%s: expected {length}", name), 2)
 	 end
 	 n.width, n.size = 1, len
+	 if n.expect ~= nil then
+	    if n.precious or n.access == 'wo' then
+	       error(fmt("%s: expect on a precious or write-only field", name), 2)
+	    end
+	    n._hasexpect = true
+	 end
 	 finish_count(n)
 	 return n
       end
@@ -307,6 +326,21 @@ local function encode(spec, v, path, rawmode)
       error(fmt("%s: value %d does not fit %d bits", path, i, nb), 0)
    end
    return i & mask(nb)
+end
+
+local function show(v)
+   if math.type(v) == 'integer' then return v < 0 and tostring(v) or fmt('0x%x', v) end
+   if type(v) == 'string' then return fmt('%q', v) end
+   if type(v) == 'function' then return 'check function' end
+   return tostring(v)
+end
+
+-- literals match the decoded or the raw value
+local function expect_ok(spec, v, raw)
+   local e = spec.expect
+   if e == nil then return true end
+   if type(e) == 'function' then return not not e(v) end
+   return v == e or raw == e
 end
 
 --
@@ -529,12 +563,14 @@ local function collect(ctx, spec, off, env, opts, name, root, elem)
    end
    n.raw = read_unit(ctx, spec, off, env, name)
    n.val = decode(spec, n.raw, opts.raw)
+   n.bad = not expect_ok(spec, decode(spec, n.raw), n.raw)
    if bits then
       n.kids = {}
       for _, b in ipairs(bits) do
 	 local r = (n.raw >> b.lo) & mask(b.nbits)
 	 n.kids[#n.kids + 1] = { name = b.name, spec = b, raw = r,
-				 val = decode(b, r, opts.raw) }
+				 val = decode(b, r, opts.raw),
+				 bad = not expect_ok(b, decode(b, r), r) }
       end
    end
    return n
@@ -570,7 +606,8 @@ local function fmtnode(n, depth, out)
    if n.skipped then
       out[#out + 1] = fmt('%-32s <%s, not read>', name, n.skipped)
    elseif n.raw ~= nil then
-      out[#out + 1] = fmt('%-32s = %s', name, fmtval(n))
+      local bad = n.bad and fmt(' (expected %s)', show(n.spec.expect)) or ''
+      out[#out + 1] = fmt('%-32s = %s%s', name, fmtval(n), bad)
    else
       out[#out + 1] = name
    end
@@ -719,6 +756,53 @@ end
 -- drop cached values of non-volatile registers (whole object tree)
 function methods.refresh(o) priv[o].ctx.cache = {} end
 
+-- read all expect anchors below spec, append mismatches to out
+local function anchors(ctx, spec, off, env, path, out, elem)
+   if spec.count and not elem then
+      for i = 0, spec.count - 1 do
+	 anchors(ctx, spec, off + i * spec.stride, env, fmt('%s[%d]', path, i), out, true)
+      end
+      return
+   end
+   if spec._kind == 'region' then
+      for _, e in ipairs(spec.fields) do
+	 local c = e.spec
+	 if c._hasexpect then
+	    anchors(ctx, c, off + e.off, merge(env, c), path .. '.' .. c.name, out)
+	 end
+      end
+      return
+   end
+   -- precious or wo inherited from a region, not visible in the spec
+   if env.precious or env.access == 'wo' then
+      out[#out + 1] = path .. ": expect on a precious or write-only register"
+      return
+   end
+   local raw = read_unit(ctx, spec, off, env, path)
+   local function cmp(s, r, p)
+      local v = decode(s, r)
+      if not expect_ok(s, v, r) then
+	 out[#out + 1] = fmt('%s: expected %s, got %s', p, show(s.expect), show(v))
+      end
+   end
+   if spec.expect ~= nil then cmp(spec, raw, path) end
+   for _, b in ipairs(spec.bits or {}) do
+      if b.expect ~= nil then
+	 cmp(b, (raw >> b.lo) & mask(b.nbits), path .. '.' .. b.name)
+      end
+   end
+end
+
+-- check expect anchors: returns ok, list of mismatches
+function methods.verify(o)
+   local p = priv[o]
+   local out = {}
+   if p.spec._hasexpect then
+      anchors(p.ctx, p.spec, p.off, p.env, p.path, out, not p.arr)
+   end
+   return #out == 0, out
+end
+
 function methods.pp(o) print(M.pps(o)) end
 function methods.cstruct(o) return M.cstruct(o) end
 
@@ -742,6 +826,7 @@ local function attrs(s)
    if s.enum then a[#a + 1] = 'enum' end
    if s.decode then a[#a + 1] = 'decode' end
    if s.count and s.stride ~= s.size then a[#a + 1] = fmt('stride=0x%x', s.stride) end
+   if s.expect ~= nil then a[#a + 1] = 'expect=' .. show(s.expect) end
    if s.doc then a[#a + 1] = '-- ' .. s.doc end
    return table.concat(a, ' ')
 end
@@ -916,7 +1001,8 @@ function M.devmem(file, off, len)
 end
 
 -- backend: buffer/mmap table, or a devmem mapping (wrapped)
-function M.new(spec, be, base)
+-- opts: verify=false skips the expect anchor check
+function M.new(spec, be, base, opts)
    spec = node(spec)
    if spec._kind == 'bits' then error("bits need an enclosing register", 2) end
    if type(be) == 'userdata' then be = M.mmap(be) end
@@ -924,9 +1010,22 @@ function M.new(spec, be, base)
    if base ~= nil and not is_off(base) then
       error("base must be a non-negative integer", 2)
    end
+   if opts ~= nil then
+      if type(opts) ~= 'table' then error("options must be a table", 2) end
+      for k in pairs(opts) do
+	 if k ~= 'verify' then error(fmt("unknown option '%s'", tostring(k)), 2) end
+      end
+   end
    local ctx = { be = be, endian = be.endian or HOST, cache = {}, shadow = {} }
-   return newobj(ctx, spec, base or 0, merge(DEFAULT_ENV, spec), spec.name,
-		 spec.count ~= nil)
+   local o = newobj(ctx, spec, base or 0, merge(DEFAULT_ENV, spec), spec.name,
+		    spec.count ~= nil)
+   if not (opts and opts.verify == false) then
+      local ok, errs = methods.verify(o)
+      if not ok then
+	 error("expect mismatch (wrong base or backend?):\n  " .. table.concat(errs, '\n  '), 2)
+      end
+   end
+   return o
 end
 
 return M

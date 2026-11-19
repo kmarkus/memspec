@@ -30,10 +30,10 @@ Attributes:
 
 - **layout**: `at=` (offset in the parent), `count=` and `stride=` (array,
   indexed from 0), `size=` (region size)
-- **inherited**: `access`, `endian` (`native`/`le`/`be`), `volatile`, `precious`,
-  `reserved`; a `precious` bitfield makes its register precious
+- **inherited**: `access`, `endian` (`native`/`le`/`be`), `volatile`,
+  `precious`, `reserved`; a `precious` bitfield makes its register precious
 - **values**: `enum={[0]="off", "on"}`, `decode=f`, `encode=f`, `reset=`
-  (initial shadow value of `wo` registers), `doc=`
+  (initial shadow value of `wo` registers), `expect=` (anchor), `doc=`
 
 ```lua
 local ms = require("memspec")
@@ -69,7 +69,30 @@ for name, info in pairs(soc.uart[2]) do ... end -- names and attributes, no read
 ```
 
 Methods (their names are reserved as field names): `tolua`, `fromlua`,
-`dump`, `pp`, `cstruct`, `fields`, `lookup`, `refresh`.
+`dump`, `pp`, `cstruct`, `fields`, `lookup`, `refresh`, `verify`.
+
+## Anchors
+
+`expect=` on a register, bitfield, `str` or `bytes` names a value that must be
+found there, e.g. a SoC id or an EEPROM magic. `ms.new` checks all anchors (in
+every array element) and fails if one does not match, which catches a wrong
+base address, device or spec before anything else is read or written.
+
+```lua
+u32 "chipid" { access = "ro",
+   bits "part" { 12, 27, expect = 0xb978 },  -- anchor the part, any revision
+   bits "rev"  { 28, 31 },
+}
+str "magic" { 4, expect = "BRD1" }
+u16 "version" { expect = function(v) return v >= 2 end }
+```
+
+- a literal matches the decoded (enum name, string) or the raw value, a
+  function is a predicate
+- `ms.new(spec, be, base, { verify = false })` skips the check, e.g. to
+  initialize a blank EEPROM; `o:verify()` returns `ok, mismatches` later
+- `expect` on a precious or write-only field is an error, it cannot be checked
+- `dump` marks mismatches with `(expected X)`, `pp` and `cstruct` show anchors
 
 ## Reading and writing everything
 
