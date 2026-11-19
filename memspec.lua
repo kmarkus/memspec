@@ -570,6 +570,11 @@ local function merge(env, spec)
    return e
 end
 
+-- a backend that bumps be.gen (ms.staged on discard) drops cached values
+local function sync(ctx)
+   if ctx.gen ~= ctx.be.gen then ctx.cache, ctx.gen = {}, ctx.be.gen end
+end
+
 local function read_unit(ctx, spec, off, env, path)
    if env.access == 'wo' then error(path .. ": write-only", 0) end
    if spec.type == 'str' or spec.type == 'bytes' then
@@ -579,6 +584,7 @@ local function read_unit(ctx, spec, off, env, path)
       end
       return table.concat(b)
    end
+   sync(ctx)
    if not env.volatile and ctx.cache[off] then return ctx.cache[off] end
    local v = ctx.be:read(off, spec.width) & mask(spec.width * 8)
    if env.endian ~= 'native' and env.endian ~= ctx.endian then
@@ -599,6 +605,7 @@ local function write_unit(ctx, spec, off, env, path, raw)
       v = bswap(raw, spec.width)
    end
    ctx.be:write(off, spec.width, v)
+   sync(ctx)
    if env.access == 'wo' then ctx.shadow[off] = raw end
    if not env.volatile then ctx.cache[off] = raw end
 end
@@ -1499,7 +1506,7 @@ function M.file(path, endian)
       ro = true
    end
    f:setvbuf('no')
-   local b = { f = f, path = path, endian = endian }
+   local b = { f = f, path = path, endian = endian, readonly = ro }
    function b:read(off, w)
       self.f:seek('set', off)
       local s = self.f:read(w)
@@ -1509,7 +1516,7 @@ function M.file(path, endian)
       return (string.unpack(ifmt(w, self.endian), s))
    end
    function b:write(off, w, v)
-      if ro then error(fmt("file %s: opened read-only", self.path), 0) end
+      if self.readonly then error(fmt("file %s: opened read-only", self.path), 0) end
       self.f:seek('set', off)
       assert(self.f:write(string.pack(ifmt(w, self.endian), v)))
       assert(self.f:flush())
@@ -1545,6 +1552,109 @@ function M.diff(a, b)
    return out
 end
 
+-- wrapper that keeps writes in memory until commit(): reads see the
+-- pending bytes laid over the backend, commit() writes each (off, width)
+-- once with its final value, in first-write order. Not for registers with
+-- side effects: repeated writes to one address collapse into one.
+function M.staged(be)
+   if type(be) ~= 'table' or not be.read then error("staged: expected a backend", 2) end
+   local st = { be = be, endian = be.endian or HOST }
+   local function f(w) return ifmt(w, st.endian) end
+
+   function st:read(off, w)
+      local b, n = {}, 0
+      for i = 0, w - 1 do
+	 b[i + 1] = self.bytes[off + i]
+	 if b[i + 1] then n = n + 1 end
+      end
+      if n == w then return (string.unpack(f(w), string.char(table.unpack(b)))) end
+      local v = self.be:read(off, w)
+      if n == 0 then return v end
+      local s = { string.pack(f(w), v & mask(w * 8)):byte(1, w) }
+      for i = 1, w do s[i] = b[i] or s[i] end
+      return (string.unpack(f(w), string.char(table.unpack(s))))
+   end
+
+   -- errors other than read-only (range, bus) only show at commit()
+   function st:write(off, w, v)
+      if self.be.readonly then
+	 error("staged: backend opened read-only", 0)
+      end
+      local s = string.pack(f(w), v)
+      for i = 0, w - 1 do self.bytes[off + i] = s:byte(i + 1) end
+      local key = off .. '/' .. w
+      if not self.seen[key] then
+	 self.seen[key] = true
+	 self.log[#self.log + 1] = { off = off, width = w }
+      end
+   end
+
+   -- { {off, width, value}, ... } in commit order
+   function st:pending()
+      local out = {}
+      for _, e in ipairs(self.log) do
+	 local b = {}
+	 for i = 0, e.width - 1 do b[i + 1] = self.bytes[e.off + i] end
+	 out[#out + 1] = { off = e.off, width = e.width,
+			   value = (string.unpack(f(e.width), string.char(table.unpack(b)))) }
+      end
+      return out
+   end
+
+   function st:discard()
+      self.bytes, self.log, self.seen = {}, {}, {}
+      self.gen = (self.gen or 0) + 1
+   end
+
+   function st:close() if self.be.close then self.be:close() end end
+
+   -- keep entries from index first on, drop the bytes only written ones covered
+   local function keep_from(self, first)
+      local log, bytes = {}, {}
+      for i = first, #self.log do log[#log + 1] = self.log[i] end
+      self:discard()
+      for _, e in ipairs(log) do
+	 self.seen[e.off .. '/' .. e.width] = true
+	 for i = 0, e.width - 1 do bytes[e.off + i] = true end
+      end
+      self.log = log
+      return bytes
+   end
+
+   -- opts: verify=true reads every write back
+   function st:commit(opts)
+      if opts ~= nil then
+	 if type(opts) ~= 'table' then error("staged: commit options must be a table", 2) end
+	 for k in pairs(opts) do
+	    if k ~= 'verify' then error(fmt("staged: unknown commit option '%s'", tostring(k)), 2) end
+	 end
+      end
+      local verify = opts and opts.verify
+      local p = self:pending()
+      for n, d in ipairs(p) do
+	 local ok, err = pcall(function()
+	    self.be:write(d.off, d.width, d.value)
+	    if not verify then return end
+	    local m = mask(d.width * 8)
+	    local got = self.be:read(d.off, d.width) & m
+	    if got ~= d.value & m then
+	       error(fmt("0x%x: wrote 0x%x, read back 0x%x", d.off, d.value & m, got), 0)
+	    end
+	 end)
+	 if not ok then
+	    local old = self.bytes
+	    local cover = keep_from(self, n)
+	    for o in pairs(cover) do self.bytes[o] = old[o] end
+	    error(fmt("staged: commit failed after %d of %d writes: %s", n - 1, #p, tostring(err)), 2)
+	 end
+      end
+      self:discard()
+   end
+
+   st:discard()
+   return st
+end
+
 -- physical memory via lua-devmem
 function M.devmem(file, off, len)
    return {
@@ -1574,7 +1684,8 @@ function M.new(spec, be, base, opts)
 	 if k ~= 'verify' then error(fmt("unknown option '%s'", tostring(k)), 2) end
       end
    end
-   local ctx = { be = be, endian = be.endian or HOST, cache = {}, shadow = {} }
+   local ctx = { be = be, endian = be.endian or HOST, cache = {}, shadow = {},
+		 gen = be.gen }
    local o = newobj(ctx, spec, base or 0, merge(DEFAULT_ENV, spec), spec.name,
 		    spec.count ~= nil)
    if spec._kind == 'tlv' then priv[o].limit = spec.size end

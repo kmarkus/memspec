@@ -757,6 +757,205 @@ function TestFile:test_read_only()
 end
 
 ------------------------------------------------------------------------
+TestStaged = {}
+
+local function staged_soc()
+   local be = logged(soc_mem())
+   local st = ms.staged(be)
+   return ms.new(soc_spec(), st), st, be
+end
+
+function TestStaged:test_writes_are_kept()
+   local o, st, be = staged_soc()
+   be:clear()
+   o.temp = 5
+   o.uart[2].ier.mode = 'dma'
+   lu.assertEquals(be.be:read(0x406, 2), 0xfff6)	-- backend untouched
+   lu.assertEquals(be.be:read(0x204, 4), 0)
+   lu.assertEquals(o.temp, 5)				-- reads see pending
+   lu.assertEquals(o.uart[2].ier.mode, 'dma')
+   lu.assertEquals(o.uart[1].ier.mode, 'dma')		-- others read live
+   for _, e in ipairs(be.log) do lu.assertNotStrContains(e, 'w@') end
+   lu.assertEquals(st:pending(), {
+      { off = 0x406, width = 2, value = 5 },
+      { off = 0x204, width = 4, value = 0x20 },
+   })
+end
+
+function TestStaged:test_commit_order_and_once_per_address()
+   local o, st, be = staged_soc()
+   o.uart[2].ier.mode = 'irq'
+   o.temp = 5
+   o.uart[2].ier.erbfi = 1
+   o.temp = 6
+   be:clear()
+   st:commit()
+   local w = {}
+   for _, e in ipairs(be.log) do if e:find('^w@') then w[#w + 1] = e end end
+   lu.assertEquals(w, { 'w@204=11', 'w@406=6' })
+   lu.assertEquals(st:pending(), {})
+   lu.assertEquals(be.be:read(0x204, 4), 0x11)
+   lu.assertEquals(o.temp, 6)
+end
+
+function TestStaged:test_overlapping_widths()
+   local b = buf(zeros(4))
+   local st = ms.staged(b)
+   local o = ms.new(region { name = 'r', u32 { name = 'w' } }, st)
+   local o8 = ms.new(region { name = 'r', u8 { name = 'a' }, u8 { name = 'b' } }, st)
+   o.w = 0x11223344
+   o8.b = 0xaa
+   lu.assertEquals(o.w, 0x1122aa44)
+   lu.assertEquals(st:pending(), { { off = 0, width = 4, value = 0x1122aa44 }, { off = 1, width = 1, value = 0xaa } })
+   st:commit()
+   lu.assertEquals(b:read(0, 4), 0x1122aa44)
+end
+
+function TestStaged:test_discard()
+   local o, st, be = staged_soc()
+   o.temp = 5
+   st:discard()
+   lu.assertEquals(o.temp, -10)
+   lu.assertEquals(st:pending(), {})
+   st:commit()
+   lu.assertEquals(be.be:read(0x406, 2), 0xfff6)
+end
+
+function TestStaged:test_big_endian_and_u64()
+   local b = ms.buffer(zeros(10), 'be')
+   local st = ms.staged(b)
+   lu.assertEquals(st.endian, 'be')
+   local o = ms.new(region { name = 'r', u16 { name = 'a' }, u64 { name = 'q' } }, st)
+   o.a = 0x0102
+   o.q = -2
+   lu.assertEquals({ o.a, o.q }, { 0x0102, -2 })
+   st:commit()
+   lu.assertEquals(b:tostring(), '\1\2' .. string.pack('>i8', -2))
+end
+
+function TestStaged:test_verify_and_partial_failure()
+   local b = buf(zeros(6))
+   local stuck = { endian = 'le',
+      read = function(_, off, w) return b:read(off, w) end,
+      write = function(_, off, w, v) if off ~= 2 then b:write(off, w, v) end end }
+   local st = ms.staged(stuck)
+   local o = ms.new(region { name = 'r', u16 { name = 'a' }, u16 { name = 'b' }, u16 { name = 'c' } }, st)
+   o.a = 1; o.b = 2; o.c = 3
+   st:commit()					-- no verify: write to b is lost silently
+   lu.assertEquals(b:read(2, 2), 0)
+   o.a = 4; o.b = 5; o.c = 6
+   lu.assertErrorMsgContains('staged: commit failed after 1 of 3 writes: 0x2: wrote 0x5, read back 0x0',
+			     function() st:commit({ verify = true }) end)
+   lu.assertEquals(b:read(0, 2), 4)
+   lu.assertEquals(st:pending(), { { off = 2, width = 2, value = 5 }, { off = 4, width = 2, value = 6 } })
+   lu.assertEquals(o.a, 4)				-- committed, read live
+   lu.assertEquals(o.c, 6)				-- still pending
+   local failing = { read = function() return 0 end, write = function() error('bus error') end }
+   local st2 = ms.staged(failing)
+   local o2 = ms.new(u16 { name = 'x' }, st2)
+   o2(1)
+   lu.assertErrorMsgContains('commit failed after 0 of 1 writes: ', function() st2:commit() end)
+   lu.assertStrContains(select(2, pcall(st2.commit, st2)), 'bus error')
+   lu.assertEquals(#st2:pending(), 1)
+end
+
+function TestStaged:test_over_file_with_anchor()
+   local name = tmpfile('BRD1' .. string.pack('>I2', 3) .. zeros(2))
+   local st = ms.staged(ms.file(name, 'be'))
+   local o = ms.new(region {
+      name = 'ee',
+      endian = 'be',
+      str { name = 'magic', 4, expect = 'BRD1' },
+			      u16 { name = 'version' }, u16 { name = 'flags' } }, st)
+   o.version = 4
+   o.flags = 0x0102
+   lu.assertEquals(slurp(name), 'BRD1\0\3\0\0')
+   st:commit({ verify = true })
+   lu.assertEquals(slurp(name), 'BRD1\0\4\1\2')
+   st:close()
+   os.remove(name)
+end
+
+function TestStaged:test_discard_drops_cache()
+   local st = ms.staged(buf(zeros(4)))
+   local o = ms.new(region { name = 'r', volatile = false, u32 { name = 'a' } }, st)
+   o.a = 7
+   lu.assertEquals(o.a, 7)
+   st:discard()
+   lu.assertEquals(o.a, 0)
+end
+
+-- backend that returns sign-extended values, like a signed read
+local function signed(b)
+   return { endian = 'le',
+      read = function(_, off, w)
+	 local v = b:read(off, w)
+	 return w < 8 and v >= 1 << (w * 8 - 1) and v - (1 << (w * 8)) or v
+      end,
+      write = function(_, off, w, v) b:write(off, w, v) end }
+end
+
+function TestStaged:test_sign_extending_backend()
+   local b = buf('\xff\xff')
+   local st = ms.staged(signed(b))
+   local o = ms.new(region { name = 'r', u8 { name = 'lo' }, u8 { name = 'hi' } }, st)
+   local o16 = ms.new(u16 { name = 'w' }, st)
+   o.lo = 0x12
+   lu.assertEquals(o16(), 0xff12)
+   o.hi = 0xfe
+   st:commit({ verify = true })
+   lu.assertEquals(b:read(0, 2), 0xfe12)
+end
+
+function TestStaged:test_verify_read_error()
+   local b = buf(zeros(4))
+   local be = { endian = 'le', fail = false,
+      read = function(self, off, w)
+	 if self.fail then error('rd') end
+	 return b:read(off, w)
+      end,
+      write = function(self, off, w, v) b:write(off, w, v); self.fail = true end }
+   local st = ms.staged(be)
+   local o = ms.new(region { name = 'r', u16 { name = 'a' }, u16 { name = 'b' } }, st)
+   o.a = 1; o.b = 2
+   lu.assertErrorMsgContains('commit failed after 0 of 2 writes: ',
+			     function() st:commit({ verify = true }) end)
+   lu.assertEquals(st:pending(), { { off = 0, width = 2, value = 1 }, { off = 2, width = 2, value = 2 } })
+end
+
+function TestStaged:test_no_backend_read_when_fully_pending()
+   local be = logged(zeros(4))
+   local st = ms.staged(be)
+   local o = ms.new(u32 { name = 'x' }, st)
+   o(5)
+   be:clear()
+   lu.assertEquals(o(), 5)
+   lu.assertEquals(be.log, {})
+end
+
+function TestStaged:test_readonly_file_fails_at_write()
+   local name = tmpfile(zeros(2))
+   local f = ms.file(name)
+   f.readonly = true
+   local st = ms.staged(f)
+   local o = ms.new(u16 { name = 'x' }, st)
+   lu.assertErrorMsgContains('opened read-only', function() o(1) end)
+   lu.assertEquals(st:pending(), {})
+   st:close()
+   lu.assertErrorMsgContains('closed file', function() f.f:read(1) end)
+   os.remove(name)
+end
+
+function TestStaged:test_errors()
+   lu.assertErrorMsgContains('staged: expected a backend', function() ms.staged({}) end)
+   local st = ms.staged(buf(zeros(2)))
+   lu.assertErrorMsgContains("staged: unknown commit option 'verfy'",
+			     function() st:commit({ verfy = true }) end)
+   lu.assertErrorMsgContains('staged: commit options must be a table',
+			     function() st:commit(true) end)
+end
+
+------------------------------------------------------------------------
 TestDiff = {}
 
 function TestDiff:test_snapshots()

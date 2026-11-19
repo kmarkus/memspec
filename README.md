@@ -585,12 +585,33 @@ The spec starts at offset 0 of the backend, `ms.new(spec, be, base)` places it
 at `base` instead, e.g. a structure in the middle of a file.
 
 `ms.file` opens read-only if the file is not writable, writes then fail.
+
 EEPROMs behind I2C are available as files via their kernel drivers, e.g.
 `/sys/bus/nvmem/devices/<dev>/nvmem` or
 `/sys/bus/i2c/devices/<bus>-<addr>/eeprom`.
 
+`ms.staged(be)` wraps a backend and keeps writes in memory until `commit()`,
+e.g. to change several EEPROM fields and write them at once:
+
+```lua
+local st = ms.staged(ms.file(path, "be"))
+local ee = ms.new(spec, st)
+ee.data.serial = "SN-0043"  -- pending, reads see the new value
+ee.version = 3
+st:pending()                --> { {off=6, width=1, value=...}, ... }
+st:commit{ verify = true }  -- write and read back, or st:discard()
+st:close()                  -- closes the wrapped backend
+```
+
+- `commit` writes each address once with its final value, in the order of the
+  first write; on failure, the rest stays pending
+- a read-only backend fails at the assignment, other write errors (range, bus)
+  only at `commit`
+- not for registers with side effects: repeated writes collapse into one
+
 A custom backend is a table with `read(self, off, width)`, `write(self, off,
-width, value)` and optionally `endian` (default: host).
+width, value)` and optionally `endian` (default: host), `readonly` and `gen`
+(a change drops the cached values of non-volatile registers).
 
 ## Functions
 
@@ -600,6 +621,7 @@ width, value)` and optionally `endian` (default: host).
 | `ms.buffer(str [, endian])`          | string buffer backend                      |
 | `ms.devmem(file, off, len)`          | devmem backend                             |
 | `ms.file(path [, endian])`           | file backend, `be:close()` closes it       |
+| `ms.staged(be)`                      | keep writes until `commit()`               |
 | `ms.diff(a, b)`                      | `{ {path, old, new}, ... }` of two tables  |
 | `ms.pp(x)`, `ms.pps(x)`              | print or return the structure              |
 | `ms.dumps(o [, opts])`               | return what `o:dump()` prints              |
