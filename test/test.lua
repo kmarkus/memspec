@@ -260,6 +260,12 @@ function TestSpec:test_method_names_reserved()
    end
 end
 
+
+function TestSpec:test_top_level_varlen()
+   lu.assertErrorMsgContains('s: needs a length outside of a tlv',
+			     function() return ms.new(str { name = 's' }, buf(zeros(4))) end)
+end
+
 ------------------------------------------------------------------------
 TestRead = {}
 
@@ -691,6 +697,19 @@ function TestW1C:test_spec_and_output()
    lu.assertErrorMsgContains("unknown attribute 'w1c'", function() return region { name = 'r', w1c = true, u8 { name = 'a' } } end)
    lu.assertStrContains(ms.pps(irq_spec()), 'pend%s+%[4%]%s+w1c', true)
    lu.assertStrContains(ms.cstruct(irq_spec()), 'uint32_t pend:1;\t/* w1c */')
+end
+
+
+function TestW1C:test_tolua_drops_w1c()
+   local o = obj(irq_spec(), string.pack('<I4', 0x33))
+   lu.assertEquals(o:tolua(), { en = 1, mode = 1 })
+   lu.assertEquals(o:tolua{ access = 'rw' }, { en = 1, mode = 1 })
+   lu.assertStrContains(ms.dumps(o), 'pend%s+= 1', true)
+   lu.assertNil(obj(irq_spec(true), zeros(4)):tolua())
+   local be = logged(string.pack('<I4', 0x33))
+   local w = ms.new(irq_spec(), be)
+   w:fromlua(w:tolua())
+   lu.assertEquals(be.log, { 'r@0', 'r@0', 'w@0=3' })	-- tolua, rmw
 end
 
 ------------------------------------------------------------------------
@@ -1179,6 +1198,52 @@ int main(void) { return 0; }
    lu.assertTrue(ok, msg)
 end
 
+
+function TestSwitch:test_selector_path_inherits_precious_and_wo()
+   local function sel(attrs)
+      local p = { name = 'p', u8 { name = 'sel' } }
+      for k, v in pairs(attrs) do p[k] = v end
+      return region {
+	 name = 'r',
+	 region(p),
+	 ms.switch { name = 'd', on = 'p.sel', [0] = u8 { name = 'a' } },
+      }
+   end
+   lu.assertErrorMsgContains("selector 'p.sel' is precious or write-only",
+			     function() return sel { precious = true } end)
+   lu.assertErrorMsgContains("selector 'p.sel' is precious or write-only",
+			     function() return sel { access = 'wo' } end)
+   lu.assertErrorMsgContains("o.d: selector 'sel' is precious or write-only",
+			     function() return region { name = 'o', precious = true,
+							u8 { name = 'sel' },
+							ms.switch { name = 'd', on = 'sel', [0] = u8 { name = 'a' } } } end)
+   -- a child overrides the inherited value
+   local ok = region {
+      name = 'r',
+      region { name = 'p', access = 'wo', u8 { name = 'sel', access = 'rw' } },
+      ms.switch { name = 'd', on = 'p.sel', [0] = u8 { name = 'a' } },
+   }
+   lu.assertEquals(ok.size, 2)
+end
+
+
+function TestSwitch:test_switch_case_named_like_attribute()
+   local spec = region {
+      name = 'r',
+      u8 { name = 'v', enum = { [0] = 'size', 'doc' } },
+      ms.switch {
+	 name = 'd',
+	 on = 'v',
+	 size = region { name = 'a', u8 { name = 'x' } },
+	 doc = region { name = 'b', u16 { name = 'y' } },
+      },
+   }
+   local o = obj(spec, '\1\2\3')
+   lu.assertEquals(o.d.y, 0x0302)
+   o.v = 'size'
+   lu.assertEquals(o.d.x, 2)
+end
+
 ------------------------------------------------------------------------
 TestTLV = {}
 
@@ -1258,8 +1323,6 @@ function TestTLV:test_writes()
    o.tlvs = { serial = 'SN777', num_macs = 4 }
    lu.assertEquals({ o.tlvs.serial, o.tlvs.num_macs }, { 'SN777', 4 })
    lu.assertEquals(#be:tostring(), #onie_img())
-   lu.assertErrorMsgContains('eeprom.tlvs.serial: expected a string of 5 bytes, resizing records is not supported',
-			     function() o.tlvs.serial = 'SN1' end)
    lu.assertErrorMsgContains('eeprom.tlvs.part: no such record, adding records is not supported',
 			     function() o.tlvs.part = 'x' end)
    lu.assertErrorMsgContains("no field 'nope'", function() o.tlvs = { nope = 1 } end)
@@ -1365,6 +1428,38 @@ _Static_assert(offsetof(struct eeprom, tlvs) == 11, "tlvs");
 int main(void) { return 0; }
 ]])
    lu.assertTrue(ok, msg)
+end
+
+
+function TestTLV:test_tlv_repeated_records_roundtrip()
+   local o = obj(onie_spec(), onie_img())
+   o:fromlua(o:tolua{ raw = true })	-- mac has decode only
+   local t = o:tolua{ raw = true }
+   t.tlvs.vendor = { '\0\0\9\9', '\0\0\8' }
+   o:fromlua(t)
+   lu.assertEquals(o:tolua().tlvs.vendor, { '\0\0\9\9', '\0\0\8' })
+   lu.assertErrorMsgContains('eeprom.tlvs.vendor: expected a list of 2 values',
+			     function() o.tlvs:fromlua({ vendor = '\0\0\1\2' }) end)
+end
+
+
+function TestTLV:test_tlv_str_write_pads()
+   local o, be = obj(onie_spec(), onie_img())
+   o.tlvs.serial = 'SN1'
+   lu.assertEquals(o.tlvs.serial, 'SN1')
+   lu.assertEquals(#be:tostring(), #onie_img())
+   lu.assertStrContains(be:tostring(), 'SN1\0\0', true)
+   lu.assertErrorMsgContains('eeprom.tlvs.serial: expected a string of at most 5 bytes, resizing records is not supported',
+			     function() o.tlvs.serial = 'SN12345' end)
+end
+
+
+function TestTLV:test_switch_in_tlv_record()
+   lu.assertErrorMsgContains('tlvs.rec: switch inside a tlv record is not supported', function()
+      return ms.tlv { name = 'tlvs', tag = 'u8', len = 'u8', size = 8,
+		      [1] = region { name = 'rec', u8 { name = 'v' },
+				     ms.switch { name = 'd', on = 'v', [0] = u8 { name = 'a' } } } }
+   end)
 end
 
 ------------------------------------------------------------------------
@@ -1701,6 +1796,17 @@ function TestToLua:test_eeprom()
    lu.assertEquals(be:tostring():sub(5, 14), '\0\4X9\0\0\0\0\0\0')
 end
 
+
+function TestToLua:test_fromlua_nil_is_noop()
+   local be = logged(zeros(1))
+   local o = ms.new(region { name = 'r', access = 'ro', u8 { name = 'a' } }, be)
+   local saved = o:tolua{ access = 'rw' }
+   lu.assertNil(saved)
+   be:clear()
+   o:fromlua(saved)
+   lu.assertEquals(be.log, {})
+end
+
 ------------------------------------------------------------------------
 TestVolatile = {}
 
@@ -1747,6 +1853,40 @@ function TestVolatile:test_refresh_from_any_object()
    soc.uart[0]:refresh()	-- cache is per ms.new() tree
    _ = soc.cfg.en
    lu.assertEquals(be:reads(0x400), 2)
+end
+
+
+-- one selector, variants of different widths and endians at offset 1
+local function overlap_spec()
+   return region {
+      name = 'r',
+      volatile = false,
+      u8 { name = 'v' },
+      ms.switch {
+	 name = 'd',
+	 on = 'v',
+	 [1] = region { name = 'a', u32 { name = 'x' } },
+	 [2] = region { name = 'b', u16 { name = 'y' }, u16 { name = 'z' } },
+	 [3] = region { name = 'c', str { name = 's', 4 } },
+	 [4] = region { name = 'e', endian = 'be', u32 { name = 'x' } },
+      },
+   }
+end
+
+function TestVolatile:test_cache_width_endian_and_str()
+   local o = obj(overlap_spec(), '\1' .. string.pack('<I4', 0x11223344))
+   lu.assertEquals(o.d.x, 0x11223344)
+   o.v = 2
+   lu.assertEquals(o.d.y, 0x3344)
+   o.v = 3
+   o.d.s = 'abcd'
+   o.v = 1
+   lu.assertEquals(o.d.x, 0x64636261)
+   o.v = 4
+   lu.assertEquals(o.d.x, 0x61626364)
+   o.d.x = 0x01020304
+   o.v = 2
+   lu.assertEquals({ o.d.y, o.d.z }, { 0x0201, 0x0403 })
 end
 
 ------------------------------------------------------------------------
@@ -1924,6 +2064,14 @@ int main(void) {
 }
 ]])
    lu.assertTrue(ok, msg)
+end
+
+
+function TestCStruct:test_cstruct_unsigned_bitfields()
+   local c = ms.cstruct(s16 { name = 't', bits { name = 'f', 0, 3 } })
+   lu.assertStrContains(c, 'int16_t raw;')
+   lu.assertStrContains(c, 'uint16_t f:4;')
+   lu.assertNotStrContains(c, '\tint16_t f:4;')
 end
 
 ------------------------------------------------------------------------

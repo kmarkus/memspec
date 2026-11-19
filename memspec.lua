@@ -211,14 +211,14 @@ local function finish_count(n)
    n.span = n.count and (n.count - 1) * n.stride + n.size or n.size
 end
 
--- resolve the selector path of switch sw among the fields of region r
--- defined so far, normalize enum names in case keys to integers
 -- resolve path among the fields of region r defined so far, return the
--- leaf spec; it must be a plain, readable register or bitfield
+-- leaf spec; it must be a plain, readable register or bitfield, also by
+-- the access and precious inherited from r on (not from r's parents)
 local function bind_path(r, path, what)
    local keys = parse_path(path)
    if not keys or #keys == 0 then error(fmt("bad %s path '%s'", what, path), 0) end
    local s, unit = r, nil
+   local acc, prec = r.access, r.precious
    for i, k in ipairs(keys) do
       if math.type(k) == 'integer' then
 	 if not s.count then error(fmt("%s '%s': not an array", what, path), 0) end
@@ -231,18 +231,22 @@ local function bind_path(r, path, what)
 	 if not e then error(fmt("%s '%s': no field '%s'", what, path, k), 0) end
 	 if s._kind == 'unit' then unit = s end
 	 s = e.spec or e
+	 if s.access ~= nil then acc = s.access end
+	 if s.precious ~= nil then prec = s.precious end
       end
    end
    if s._kind ~= 'unit' and s._kind ~= 'bits' or (s.bits and #s.bits > 0) or s.count then
       error(fmt("%s '%s' must be a plain register or bitfield", what, path), 0)
    end
    local u = unit or s
-   if s.precious or u.precious or u._bprecious or s.access == 'wo' or u.access == 'wo' then
+   if prec or u.precious or u._bprecious or acc == 'wo' or u.access == 'wo' then
       error(fmt("%s '%s' is precious or write-only", what, path), 0)
    end
    return s
 end
 
+-- resolve the selector path of switch sw among the fields of region r
+-- defined so far, normalize enum names in case keys to integers
 local function switch_bind(r, sw)
    if type(sw.on) == 'function' then return nil, sw.cases end
    local s = bind_path(r, sw.on, 'selector')
@@ -284,6 +288,7 @@ function M.region(t)
 		   name, c.name, off, pos), 2)
       end
       if c._hasexpect then n._hasexpect = true end
+      if c._kind == 'switch' or c._hasswitch then n._hasswitch = true end
       local e = { spec = c, off = off }
       if c._kind == 'switch' then
 	 local ok, err = pcall(function() e.sel, e.cases = switch_bind(n, c) end)
@@ -404,9 +409,10 @@ function M.switch(t)
    local name = nameof(t)
    local a, cases = {}, {}
    for k, v in pairs(t) do
-      if k == 'name' or type(k) == 'string' and ATTRS.switch[k] then
+      local isnode = type(v) == 'table' and v._kind
+      if k == 'name' or type(k) == 'string' and ATTRS.switch[k] and (k == 'default' or not isnode) then
 	 a[k] = v
-      elseif type(v) == 'table' and v._kind then
+      elseif isnode then
 	 if type(k) ~= 'string' and math.type(k) ~= 'integer' then
 	    error(fmt("%s: case keys must be integers or strings", tostring(name)), 2)
 	 end
@@ -470,6 +476,9 @@ function M.tlv(t)
       v = node(v)
       if v._kind == 'bits' or v._kind == 'switch' or v._kind == 'tlv' or v._dyn then
 	 error(fmt("%s.%s: records must be registers, strings or regions", name, v.name), 2)
+      end
+      if v._hasswitch then
+	 error(fmt("%s.%s: switch inside a tlv record is not supported", name, v.name), 2)
       end
       if v._hasexpect then error(fmt("%s.%s: expect inside a tlv", name, v.name), 2) end
       if n.tags[v.name] then error(fmt("%s: duplicate record name '%s'", name, v.name), 2) end
@@ -575,6 +584,13 @@ local function sync(ctx)
    if ctx.gen ~= ctx.be.gen then ctx.cache, ctx.gen = {}, ctx.be.gen end
 end
 
+-- cache entries { w, e, v } by offset; a write drops all entries it overlaps
+local function uncache(ctx, off, w)
+   for o, c in pairs(ctx.cache) do
+      if o < off + w and off < o + c.w then ctx.cache[o] = nil end
+   end
+end
+
 local function read_unit(ctx, spec, off, env, path)
    if env.access == 'wo' then error(path .. ": write-only", 0) end
    if spec.type == 'str' or spec.type == 'bytes' then
@@ -585,12 +601,13 @@ local function read_unit(ctx, spec, off, env, path)
       return table.concat(b)
    end
    sync(ctx)
-   if not env.volatile and ctx.cache[off] then return ctx.cache[off] end
+   local c = not env.volatile and ctx.cache[off]
+   if c and c.w == spec.width and c.e == env.endian then return c.v end
    local v = ctx.be:read(off, spec.width) & mask(spec.width * 8)
    if env.endian ~= 'native' and env.endian ~= ctx.endian then
       v = bswap(v, spec.width)
    end
-   if not env.volatile then ctx.cache[off] = v end
+   if not env.volatile then ctx.cache[off] = { w = spec.width, e = env.endian, v = v } end
    return v
 end
 
@@ -598,6 +615,8 @@ local function write_unit(ctx, spec, off, env, path, raw)
    if env.access == 'ro' then error(path .. ": read-only", 0) end
    if spec.type == 'str' or spec.type == 'bytes' then
       for i = 1, #raw do ctx.be:write(off + i - 1, 1, raw:byte(i)) end
+      sync(ctx)
+      uncache(ctx, off, #raw)
       return
    end
    local v = raw
@@ -606,8 +625,9 @@ local function write_unit(ctx, spec, off, env, path, raw)
    end
    ctx.be:write(off, spec.width, v)
    sync(ctx)
+   uncache(ctx, off, spec.width)
    if env.access == 'wo' then ctx.shadow[off] = raw end
-   if not env.volatile then ctx.cache[off] = raw end
+   if not env.volatile then ctx.cache[off] = { w = spec.width, e = env.endian, v = raw } end
 end
 
 --
@@ -726,13 +746,17 @@ local function rec_name(s, tag)
    return s.cases[tag] and s.cases[tag].name or fmt('[0x%x]', tag)
 end
 
--- first record for key (name or tag) or nil, tag
-local function tlv_find(p, k)
+-- nth (default first) record for key (name or tag) or nil, tag
+local function tlv_find(p, k, nth)
    local s = p.spec
    local tag = math.type(k) == 'integer' and k or s.tags[k]
    if tag == nil then error(fmt("%s: no field '%s'", p.path, tostring(k)), 3) end
+   local i = 0
    for _, rec in ipairs(tlv_scan(p.ctx, s, p.off, p.env, p.limit, p.path)) do
-      if rec.tag == tag then return rec, tag end
+      if rec.tag == tag then
+	 i = i + 1
+	 if i == (nth or 1) then return rec, tag end
+      end
    end
    return nil, tag
 end
@@ -748,16 +772,16 @@ local function tlv_get(p, k)
    return elem_get(p.ctx, rs, rec.off, env, path)
 end
 
-local function tlv_set(p, k, v)
-   local rec, tag = tlv_find(p, k)
+local function tlv_set(p, k, v, nth)
+   local rec, tag = tlv_find(p, k, nth)
    local path = p.path .. '.' .. rec_name(p.spec, tag)
    if not rec then error(path .. ": no such record, adding records is not supported", 0) end
    local rs, how = rec_spec(p.spec, rec)
    if not rs then error(path .. ': ' .. how, 0) end
    if how ~= 'fixed' then
       local ev = rs.encode and rs.encode(v) or v
-      if type(ev) ~= 'string' or #ev ~= rec.len then
-	 error(fmt("%s: expected a string of %d bytes, resizing records is not supported", path, rec.len), 0)
+      if type(ev) ~= 'string' or #ev > rec.len then
+	 error(fmt("%s: expected a string of at most %d bytes, resizing records is not supported", path, rec.len), 0)
       end
    end
    local env = merge(p.env, rs)
@@ -946,13 +970,15 @@ function collect(ctx, spec, off, env, opts, name, root, elem, limit)
       end
       return #n.kids > 0 and n or nil
    end
-   if env.access == 'wo' then return nil end
+   if env.access == 'wo' or opts.no_w1c and spec.w1c then return nil end
    local bits
    if spec.bits and #spec.bits > 0 then
       bits = {}
       for _, b in ipairs(spec.bits) do
 	 local benv = merge(env, b)
-	 if benv.access ~= 'wo' and pass(b, benv, opts) then bits[#bits + 1] = b end
+	 if benv.access ~= 'wo' and not (opts.no_w1c and b.w1c) and pass(b, benv, opts) then
+	    bits[#bits + 1] = b
+	 end
       end
       if #bits == 0 then return nil end
    elseif not pass(spec, env, opts) then
@@ -1031,7 +1057,7 @@ end
 
 local OPTS = set('access', 'filter', 'precious', 'reserved', 'raw')
 
-local function collect_obj(o, opts)
+local function collect_obj(o, opts, no_w1c)
    if opts ~= nil then
       if type(opts) ~= 'table' then error("options must be a table", 3) end
       for k in pairs(opts) do
@@ -1046,7 +1072,9 @@ local function collect_obj(o, opts)
    end
    local p = priv[o]
    local name = p.path:match('[^.]*$')
-   return collect(p.ctx, p.spec, p.off, p.env, opts or {}, name, true, not p.arr, p.limit)
+   local o2 = { no_w1c = no_w1c }
+   for k, v in pairs(opts or {}) do o2[k] = v end
+   return collect(p.ctx, p.spec, p.off, p.env, o2, name, true, not p.arr, p.limit)
 end
 
 --
@@ -1055,8 +1083,9 @@ end
 
 -- opts: access='rw', filter=function(spec, env), precious=true,
 -- reserved=true, raw=true (no enum/decode conversion)
+-- w1c bits are left out: they read a status and writing them clears it
 function methods.tolua(o, opts)
-   local n = collect_obj(o, opts)
+   local n = collect_obj(o, opts, true)
    return n and totable(n)
 end
 
@@ -1072,6 +1101,7 @@ function methods.dump(o, opts) print(M.dumps(o, opts)) end
 
 -- write a tolua() style value back, fields in spec order
 function methods.fromlua(o, v)
+   if v == nil then return end	-- e.g. an empty tolua() snapshot
    local p = priv[o]
    local s = p.spec
    if s._kind == 'tlv' then
@@ -1083,7 +1113,23 @@ function methods.fromlua(o, v)
 	 if type(ta) ~= type(tb) then return type(ta) == 'number' end
 	 return ta < tb
       end)
-      for _, k in ipairs(keys) do o[k] = v[k] end
+      local cnt = {}
+      for _, rec in ipairs(tlv_scan(p.ctx, s, p.off, p.env, p.limit, p.path)) do
+	 cnt[rec.tag] = (cnt[rec.tag] or 0) + 1
+      end
+      for _, k in ipairs(keys) do
+	 local tag = math.type(k) == 'integer' and k or s.tags[k]
+	 local n = tag and cnt[tag] or 0
+	 if n > 1 then	-- repeated records, a list as from tolua
+	    local l = v[k]
+	    if type(l) ~= 'table' or #l ~= n then
+	       error(fmt("%s.%s: expected a list of %d values", p.path, rec_name(s, tag), n), 2)
+	    end
+	    for i = 1, n do tlv_set(p, k, l[i], i) end
+	 else
+	    o[k] = v[k]
+	 end
+      end
       return
    end
    if p.arr then
@@ -1389,6 +1435,7 @@ cdecl = function(s, ind, out, elem)
       out[#out + 1] = fmt('%s} %s;', ind, s.name)
    elseif s.bits and #s.bits > 0 then
       local t = CT[s.type]
+      local bt = (t:gsub('^int', 'uint'))	-- bits read unsigned
       local sorted = { table.unpack(s.bits) }
       table.sort(sorted, function(a, b) return a.lo < b.lo end)
       out[#out + 1] = ind .. 'union {' .. ccomment(s)
@@ -1396,12 +1443,12 @@ cdecl = function(s, ind, out, elem)
       out[#out + 1] = ind .. '\tstruct {'
       local pos = 0
       for _, b in ipairs(sorted) do
-	 if b.lo > pos then out[#out + 1] = fmt('%s\t\t%s :%d;', ind, t, b.lo - pos) end
-	 out[#out + 1] = fmt('%s\t\t%s %s:%d;%s', ind, t, b.name, b.nbits, ccomment(b))
+	 if b.lo > pos then out[#out + 1] = fmt('%s\t\t%s :%d;', ind, bt, b.lo - pos) end
+	 out[#out + 1] = fmt('%s\t\t%s %s:%d;%s', ind, bt, b.name, b.nbits, ccomment(b))
 	 pos = b.hi + 1
       end
       if pos < s.width * 8 then
-	 out[#out + 1] = fmt('%s\t\t%s :%d;', ind, t, s.width * 8 - pos)
+	 out[#out + 1] = fmt('%s\t\t%s :%d;', ind, bt, s.width * 8 - pos)
       end
       out[#out + 1] = ind .. '\t};'
       out[#out + 1] = fmt('%s} %s%s;', ind, s.name, suffix)
@@ -1671,6 +1718,7 @@ function M.new(spec, be, base, opts)
    spec = node(spec)
    if spec._kind == 'bits' then error("bits need an enclosing register", 2) end
    if spec._kind == 'switch' then error("switch needs an enclosing region", 2) end
+   if spec._varlen then error(fmt("%s: needs a length outside of a tlv", spec.name), 2) end
    if spec._dyn and spec._kind == 'tlv' then
       error("tlv with a runtime size needs an enclosing region", 2)
    end

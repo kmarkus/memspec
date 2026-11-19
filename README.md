@@ -2,12 +2,12 @@
 
 # memspec
 
-**[Quickstart](#quickstart) · [Spec](#spec) · [Attributes](#attributes) · [Objects](#objects) · [Backends](#backends) · [Functions](#functions) · [Tests](#tests) · [License](#license)**
+**[Quickstart](#quickstart) - [Spec](#spec) - [Attributes](#attributes) - [Objects](#objects) - [Backends](#backends) - [Functions](#functions) - [Tests](#tests) - [License](#license)**
 
 </div>
 
-`memspec` is a declarative Lua DSL (5.3+) to describe memory regions, such
-as CPU registers or EEPROM contents, and to read and write them:
+`memspec` is a declarative Lua DSL (5.3+) to describe memory regions, such as
+CPU registers or EEPROM contents, and to read and write them:
 
 - **hierarchical** specs of regions, registers and bitfields, with templates as
   plain Lua functions
@@ -50,32 +50,11 @@ as CPU registers or EEPROM contents, and to read and write them:
 
 ## Quickstart
 
+A spec describes the layout, `ms.new` maps it onto a backend:
+
 ```lua
 local ms = require("memspec")
 local region, u32, bits = ms.region, ms.u32, ms.bits
-
--- a template is a plain Lua function
-local function uart(name, p)
-   return region {
-      name = name,
-      at = p.at,
-      count = p.count,
-      stride = 0x1000,
-      u32 { name = "rbr", access = "ro", precious = true },  -- read pops fifo
-      u32 {
-         name = "ier",
-         bits { name = "rx", 0 },
-         bits { name = "mode", 5, 4, enum = { [0] = "off", "irq", "dma" } },
-      },
-      u32 {
-         name = "lsr",
-         at = 0x14,
-         access = "ro",
-         bits { name = "dr", 0 },
-         bits { name = "oe", 1, precious = true },  -- cleared by reading
-      },
-   }
-end
 
 local spec = region {
    name = "soc",
@@ -85,7 +64,23 @@ local spec = region {
       bits { name = "part", 12, 27, expect = 0xb978 },  -- anchor
       bits { name = "rev", 28, 31 },
    },
-   uart("uart", { at = 0x1000, count = 2 }),
+   u32 {
+      name = "irq",
+      bits { name = "en", 0, 3 },
+      bits { name = "pend", 4, 7, w1c = true },  -- write 1 to clear
+   },
+   region {
+      name = "uart",
+      at = 0x1000,
+      count = 2,  -- uart[0], uart[1]
+      stride = 0x1000,
+      u32 { name = "rbr", access = "ro", precious = true },  -- read pops fifo
+      u32 {
+         name = "ier",
+         bits { name = "rx", 0 },
+         bits { name = "mode", 5, 4, enum = { [0] = "off", "irq", "dma" } },
+      },
+   },
 }
 
 local soc = ms.new(spec, ms.devmem("/dev/mem", 0x44e00000, spec.size))
@@ -102,11 +97,13 @@ Index the object to read and assign to write:
 
 ```lua
 > soc.uart[1].ier.mode
-dma
+off
 > soc.uart[1].ier.mode = "irq"                -- read-modify-write
 > soc.uart[0].ier = { rx = 1, mode = "dma" }  -- one write
 > soc.uart[1].ier()                           -- raw value
-17
+16
+> soc.irq.en = 0xf                            -- writes pend as 0, keeps it
+> soc.irq.pend = 1                            -- clears pending irq 0
 ```
 
 Dump everything. Precious registers are skipped:
@@ -117,41 +114,70 @@ soc
   chipid                         = 0x2b978000
     part                         = 0xb978
     rev                          = 2
+  irq                            = 0x0000001f
+    en                           = 0xf
+    pend                         = 1
   uart
     [0]
       rbr                        <precious, not read>
       ier                        = 0x00000021
         rx                       = 1
         mode                     = dma (0x2)
-      lsr                        <precious, not read>
     [1]
       ...
 ```
 
-Save the writable registers and restore them later:
+Save the writable uart registers and restore them later:
 
 ```lua
-local saved = soc:tolua{ access = "rw" }
--- { uart = { [0] = { ier = { rx = 1, mode = "dma" } }, [1] = ... } }
-soc:fromlua(saved)
+local saved = soc.uart:tolua{ access = "rw" }
+-- { [0] = { ier = { rx = 1, mode = "dma" } }, [1] = { ier = ... } }
+soc.uart:fromlua(saved)
 ```
 
 Show the layout, or generate a C struct with `soc:cstruct()`:
 
 ```
 > soc:pp()
-soc                              0x000000 {0x2018}
+soc                              0x000000 {0x2008}
   chipid                         0x000000 u32      ro
     part                                  [27:12]  expect=0xb978
     rev                                   [31:28]
-  uart[2]                        0x001000 {0x18}   stride=0x1000
+  irq                            0x000004 u32
+    en                                    [3:0]
+    pend                                  [7:4]    w1c
+  uart[2]                        0x001000 {0x8}    stride=0x1000
     rbr                          0x001000 u32      ro precious
     ier                          0x001004 u32
       rx                                  [0]
       mode                                [5:4]    enum
-    lsr                          0x001014 u32      ro precious
-      dr                                  [0]
-      oe                                  [1]      precious
+```
+
+Data layouts work the same way. This EEPROM has strings and a layout that
+depends on the version field. `ms.staged` keeps the writes until `commit`:
+
+```lua
+local spec = region {
+   name = "board",
+   endian = "be",
+   ms.str { name = "magic", 4, expect = "BRD1" },
+   ms.u16 { name = "version" },
+   ms.switch {
+      name = "data",
+      on = "version",
+      [1] = region { name = "v1", ms.str { name = "serial", 8 } },
+      [2] = region {
+         name = "v2",
+         ms.str { name = "serial", 16 },
+         ms.bytes { name = "mac", 6 },
+      },
+   },
+}
+
+local st = ms.staged(ms.file("/sys/bus/i2c/devices/0-0050/eeprom", "be"))
+local ee = ms.new(spec, st)
+ee.data.serial = "SN-0043"  -- pending
+st:commit{ verify = true }  -- write and read back
 ```
 
 More in [examples/](examples/): `regs.lua` (registers), `eeprom.lua` and
@@ -290,10 +316,12 @@ SN-42
 ```
 
 - `on` is the path of an earlier field relative to the region (`"version"`,
-  `"hdr.ver"`), or `function(parent)` returning the key
+  `"hdr.ver"`), or `function(parent)` returning the key; the field must not be
+  `precious` or `wo`, also not by inheritance
 - keys are the field's decoded values: integers, `enum` names, strings
 - a `switch` takes the size of its largest variant, like a union, so later
   fields keep fixed offsets; `size` can make it larger
+- `switch` is not allowed in tlv records
 - a value without a variant and without `default` is an error on access, a
   mismatch for `ms.new` and `verify`, and `<no variant for version=0x3>` in
   `dump`
@@ -345,31 +373,50 @@ tlvs
   must match their size
 - a missing record reads as `nil`, unknown tags are raw bytes under their
   number (`ee.tlvs[0x99]`), repeated records are a list in `tolua`
-- writes keep the record length, adding, removing or resizing records is not
-  supported
+- writes keep the record length, shorter strings are NUL padded; adding,
+  removing or resizing records is not supported
 
 ### Templates
 
 Templates are plain Lua functions returning a node, parameters are function
-arguments. See `uart` in the [Quickstart](#quickstart).
+arguments:
+
+```lua
+local function timer(name, at)
+   return region {
+      name = name,
+      at = at,
+      u32 { name = "ctrl", bits { name = "en", 0 }, bits { name = "irq", 1 } },
+      u32 { name = "load" },
+      u32 { name = "count", access = "ro" },
+   }
+end
+
+local spec = region {
+   name = "soc",
+   timer("tim0", 0x2000),
+   timer("tim1", 0x3000),
+}
+```
 
 ## Attributes
 
-| Attribute               | Applies to              | Inherited | Default  | Meaning                   |
-|-------------------------|-------------------------|-----------|----------|---------------------------|
-| `access`                | all                     | yes       | `rw`     | `ro`, `rw` or `wo`        |
-| `precious`              | all                     | yes       | `false`  | read only when requested  |
-| `w1c`                   | register, `bits`        | no        | `false`  | write 1 to clear          |
-| `volatile`              | `region`, register      | yes       | `true`   | `false`: cache reads      |
-| `endian`                | `region`, register      | yes       | `native` | `native`, `le` or `be`    |
-| `reserved`              | all                     | yes       | `false`  | hidden in `tolua`, `dump` |
-| `expect`                | register, `bits`, `str` | no        |          | anchor value or predicate |
-| `enum`                  | register, `bits`        | no        |          | integer to name mapping   |
-| `decode`, `encode`      | register, `bits`, `str` | no        |          | value conversion          |
-| `reset`                 | register                | no        | `0`      | initial `wo` shadow value |
-| `at`, `count`, `stride` | all but `bits`          | no        |          | layout                    |
-| `size`                  | `region`                | no        |          | region size               |
-| `doc`                   | all                     | no        |          | shown by `pp`             |
+| Attribute          | Applies to                | Inherited | Default  | Meaning                   |
+|--------------------|---------------------------|-----------|----------|---------------------------|
+| `access`           | all                       | yes       | `rw`     | `ro`, `rw` or `wo`        |
+| `precious`         | all                       | yes       | `false`  | read only when requested  |
+| `w1c`              | register, `bits`          | no        | `false`  | write 1 to clear          |
+| `volatile`         | all but `bits`, `str`     | yes       | `true`   | `false`: cache reads      |
+| `endian`           | all but `bits`, `str`     | yes       | `native` | `native`, `le` or `be`    |
+| `reserved`         | all                       | yes       | `false`  | hidden in `tolua`, `dump` |
+| `expect`           | register, `bits`, `str`   | no        |          | anchor value or predicate |
+| `enum`             | register, `bits`          | no        |          | integer to name mapping   |
+| `decode`, `encode` | register, `bits`, `str`   | no        |          | value conversion          |
+| `reset`            | register                  | no        | `0`      | initial `wo` shadow value |
+| `at`               | all but `bits`            | no        |          | offset in the parent      |
+| `count`, `stride`  | `region`, register, `str` | no        |          | array                     |
+| `size`             | `region`, `switch`, `tlv` | no        |          | size                      |
+| `doc`              | all                       | no        |          | shown by `pp`             |
 
 Unknown attributes, wrongly typed values and extra positional values are
 errors.
@@ -425,9 +472,9 @@ u32 {
 > o.irq.pend = 1  -- clears pend
 ```
 
-`w1c = true` on a register makes all its bits `w1c`. Raw writes and
-`fromlua` with a value for the bit write what they are given, so restoring a
-snapshot with a pending bit set clears it.
+`w1c = true` on a register makes all its bits `w1c`. `tolua` leaves `w1c` bits
+out, so restoring a snapshot does not clear them. Raw writes and `fromlua` with
+a value for the bit write what they are given.
 
 ### `volatile`
 
@@ -543,13 +590,17 @@ uart[1].ier.mode	dma	irq
 | Option            | Effect                                           |
 |-------------------|--------------------------------------------------|
 | `access = "rw"`   | only fields with this access                     |
-| `filter = f`      | keep a field if `f(spec, env)`, `env` holds the inherited attributes |
+| `filter = f`      | only fields where `f(spec, env)` is true         |
 | `precious = true` | also read `precious` registers                   |
 | `reserved = true` | include `reserved` fields                        |
 | `raw = true`      | no `enum` and `decode` conversion                |
 
-`dump` takes the same options. `fromlua` fails on unknown or `ro` fields: use
-`tolua{ access = "rw" }` for tables to write back.
+`env` holds the inherited attributes. `dump` takes the same options.
+
+- `tolua` leaves out `w1c` bits and returns `nil` if nothing is left,
+  `fromlua(nil)` writes nothing
+- `fromlua` fails on unknown or `ro` fields: use `tolua{ access = "rw" }` for
+  tables to write back
 
 ### Methods
 
@@ -579,7 +630,7 @@ local t   = ms.new(spec, ms.buffer(string.rep("\0", spec.size)))
 |-----------------------------|--------------------------------------------|
 | `ms.devmem(file, off, len)` | physical memory, mapped via lua-devmem     |
 | `ms.file(path [, endian])`  | a file: sysfs eeprom, nvmem, image dump    |
-| `ms.buffer(str [, endian])` | a Lua string, e.g. for tests; result via `:tostring()` |
+| `ms.buffer(str [, endian])` | a Lua string, read back with `:tostring()` |
 
 The spec starts at offset 0 of the backend, `ms.new(spec, be, base)` places it
 at `base` instead, e.g. a structure in the middle of a file.
