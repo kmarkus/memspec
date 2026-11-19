@@ -6,7 +6,7 @@
 -- object:  ms.new(spec, backend [, base]) -> indexable, writable object
 -- backend: :read(off, width) / :write(off, width, val), values in the
 --          byte order of backend.endian (default: host)
---          (ms.buffer, ms.mmap, ms.devmem)
+--          (ms.buffer, ms.file, ms.devmem)
 
 local M = {}
 local fmt = string.format
@@ -1163,15 +1163,6 @@ end
 local RD = { [1] = 'read_u8', [2] = 'read_u16', [4] = 'read_u32', [8] = 'read_u64' }
 local WR = { [1] = 'write_u8', [2] = 'write_u16', [4] = 'write_u32', [8] = 'write_u64' }
 
--- wrap a lua-devmem mapping
-function M.mmap(m)
-   return {
-      m = m,
-      endian = HOST,
-      read = function(self, off, w) return self.m[RD[w]](self.m, off) end,
-      write = function(self, off, w, v) self.m[WR[w]](self.m, off, v) end,
-   }
-end
 
 -- file backend, e.g. sysfs eeprom or nvmem; read-only if not writable
 function M.file(path, endian)
@@ -1233,17 +1224,22 @@ function M.diff(a, b)
    return out
 end
 
+-- physical memory via lua-devmem
 function M.devmem(file, off, len)
-   return M.mmap(require('devmem').new(file, off, len))
+   return {
+      m = require('devmem').new(file, off, len),
+      endian = HOST,
+      read = function(self, o, w) return self.m[RD[w]](self.m, o) end,
+      write = function(self, o, w, v) self.m[WR[w]](self.m, o, v) end,
+   }
 end
 
--- backend: buffer/mmap table, or a devmem mapping (wrapped)
+-- backend: ms.buffer, ms.file, ms.devmem or a table with read/write
 -- opts: verify=false skips the expect anchor check
 function M.new(spec, be, base, opts)
    spec = node(spec)
    if spec._kind == 'bits' then error("bits need an enclosing register", 2) end
    if spec._kind == 'switch' then error("switch needs an enclosing region", 2) end
-   if type(be) == 'userdata' then be = M.mmap(be) end
    if type(be) ~= 'table' or not be.read then error("expected a backend", 2) end
    if base ~= nil and not is_off(base) then
       error("base must be a non-negative integer", 2)

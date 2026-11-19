@@ -441,7 +441,10 @@ end
 function TestEndian:test_backend_defaults()
    lu.assertTrue(ms.host_endian == 'le' or ms.host_endian == 'be')
    lu.assertEquals(ms.buffer('').endian, ms.host_endian)
-   lu.assertEquals(ms.mmap({}).endian, ms.host_endian)
+   local saved = package.loaded.devmem
+   package.loaded.devmem = { new = function() return {} end }
+   lu.assertEquals(ms.devmem('x', 0, 4).endian, ms.host_endian)
+   package.loaded.devmem = saved
    lu.assertErrorMsgContains('buffer: endian must be le or be', function() ms.buffer('', 'native') end)
    -- custom backend without endian: host order
    local raw = { read = function() return 0x0102 end, write = function() end }
@@ -1465,6 +1468,7 @@ end
 function TestBackend:test_new_errors()
    lu.assertErrorMsgContains('expected a backend', function() ms.new(u8 'x' {}, {}) end)
    lu.assertErrorMsgContains('expected a backend', function() ms.new(u8 'x' {}) end)
+   lu.assertErrorMsgContains('expected a backend', function() ms.new(u8 'x' {}, io.stdout) end)
    lu.assertErrorMsgContains('bits need an enclosing register', function()
       ms.new(bits 'b' { 0 }, buf('\0')) end)
    lu.assertErrorMsgContains('not a memspec node', function() ms.new({}, buf('\0')) end)
@@ -1482,8 +1486,8 @@ function TestBackend:test_curried_spec()
    lu.assertEquals(ms.new(u8 'x', buf('\7'))(), 7)
 end
 
-function TestBackend:test_mmap_wrapper()
-   local calls = {}
+function TestBackend:test_devmem_wrapper()
+   local calls, args = {}, nil
    local fake = {
       read_u8 = function(_, off) calls[#calls + 1] = 'r8@' .. off; return 1 end,
       read_u16 = function(_, off) calls[#calls + 1] = 'r16@' .. off; return 2 end,
@@ -1491,7 +1495,12 @@ function TestBackend:test_mmap_wrapper()
       read_u64 = function(_, off) calls[#calls + 1] = 'r64@' .. off; return 4 end,
       write_u32 = function(_, off, v) calls[#calls + 1] = 'w32@' .. off .. '=' .. v end,
    }
-   local o = ms.new(region 'r' { u8 'a', u16 'b' { at = 2 }, u32 'c', u64 'd' }, ms.mmap(fake))
+   local saved = package.loaded.devmem
+   package.loaded.devmem = { new = function(...) args = { ... }; return fake end }
+   local be = ms.devmem('/dev/mem', 0x1000, 16)
+   package.loaded.devmem = saved
+   lu.assertEquals(args, { '/dev/mem', 0x1000, 16 })
+   local o = ms.new(region 'r' { u8 'a', u16 'b' { at = 2 }, u32 'c', u64 'd' }, be)
    lu.assertEquals({ o.a, o.b, o.c, o.d }, { 1, 2, 3, 4 })
    o.c = 9
    lu.assertEquals(calls, { 'r8@0', 'r16@2', 'r32@4', 'r64@8', 'w32@4=9' })
@@ -1504,7 +1513,7 @@ function TestBackend:test_devmem()
    local file = os.tmpname()
    local fh = io.open(file, 'wb'); fh:write(zeros(0x1000)); fh:close()
    local m = devmem.new(file, 0, 0x408)
-   local soc = ms.new(soc_spec(), m)	-- userdata is wrapped
+   local soc = ms.new(soc_spec(), ms.devmem(file, 0, 0x408))
    soc.uart[1].ier = { mode = 'dma', erbfi = 1 }
    soc.cfg.div = 0x55
    soc.temp = -2
