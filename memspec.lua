@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: LGPL-2.0+
+--
 -- memspec: declarative memory region DSL (Lua 5.3+)
 --
 -- spec:    region / u8..u64 / s8..s64 / f32 / f64 / str / bytes / bits
