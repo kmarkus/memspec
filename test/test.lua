@@ -1,0 +1,1069 @@
+-- memspec tests (luaunit)
+-- usage: lua test/test.lua [luaunit options]
+--        LUA_CPATH=<devmem-builddir>/?.so lua test/test.lua  (+ devmem tests)
+
+package.path = (arg[0]:match('(.*/)') or './') .. '../?.lua;' .. package.path
+local lu = require('luaunit')
+local ms = require('memspec')
+local region, bits, str, bytes = ms.region, ms.bits, ms.str, ms.bytes
+local u8, u16, u32, u64 = ms.u8, ms.u16, ms.u32, ms.u64
+local s8, s16, s32, s64, f32, f64 = ms.s8, ms.s16, ms.s32, ms.s64, ms.f32, ms.f64
+
+local function zeros(n) return string.rep('\0', n) end
+local function buf(s) return ms.buffer(s, 'le') end
+
+-- buffer backend that logs accesses as "r@off" / "w@off=val"
+local function logged(s)
+   local be = buf(s)
+   local l = { log = {}, be = be }
+   function l:read(off, w)
+      self.log[#self.log + 1] = ('r@%x'):format(off)
+      return be:read(off, w)
+   end
+   function l:write(off, w, v)
+      self.log[#self.log + 1] = ('w@%x=%x'):format(off, v & ((1 << (w * 8)) - 1))
+      return be:write(off, w, v)
+   end
+   function l:reads(off)
+      local n = 0
+      for _, e in ipairs(self.log) do if e == ('r@%x'):format(off) then n = n + 1 end end
+      return n
+   end
+   function l:clear() self.log = {} end
+   return l
+end
+
+-- one object over a fresh buffer
+local function obj(spec, s) local be = buf(s); return ms.new(spec, be), be end
+
+local function uart_t(name, p)
+   return region(name) { count = p.count, stride = 0x100,
+      u32 'rbr' { access = 'ro', precious = true },
+      u32 'ier' {
+	 bits 'erbfi' { 0 },
+	 bits 'mode' { 5, 4, enum = { [0] = 'off', 'irq', 'dma' } },
+      },
+      u32 'lsr' { at = 0x14, access = 'ro',
+	 bits 'dr' { 0 },
+	 bits 'oe' { 1, precious = true },
+      },
+      u32 'thr' { access = 'wo' },
+      u32 'rsv' { reserved = true },
+   }
+end
+
+local function soc_spec()
+   return region 'soc' {
+      uart_t('uart', { count = 4 }),
+      u32 'cfg' { at = 0x400, volatile = false,
+	 bits 'en' { 0 },
+	 bits 'div' { 8, 15 },
+	 bits 'id' { 16, 23, access = 'ro' },
+	 bits 'pad' { 24, 31, reserved = true },
+      },
+      u16 'ver' { endian = 'be' },
+      s16 'temp',
+   }
+end
+
+-- soc memory: uart[1] ier=0x21 lsr=0x3 rbr=0x41, cfg=0x00420a01,
+-- ver=0x0102 (be), temp=-10
+local function soc_mem()
+   local be = buf(zeros(0x408))
+   be:write(0x104, 4, 0x21)
+   be:write(0x114, 4, 0x3)
+   be:write(0x100, 4, 0x41)
+   be:write(0x400, 4, 0x00420a01)
+   be:write(0x404, 2, 0x0201)
+   be:write(0x406, 2, 0xfff6)
+   return be:tostring()
+end
+
+------------------------------------------------------------------------
+TestSpec = {}
+
+function TestSpec:test_unit_widths()
+   for typ, w in pairs({ u8 = 1, u16 = 2, u32 = 4, u64 = 8, s8 = 1, s16 = 2,
+			 s32 = 4, s64 = 8, f32 = 4, f64 = 8 }) do
+      local n = ms[typ] 'x' {}
+      lu.assertEquals(n.width, w, typ)
+      lu.assertEquals(n.size, w, typ)
+      lu.assertEquals(n.type, typ)
+   end
+   lu.assertEquals(str 's' { 7 }.size, 7)
+   lu.assertEquals(bytes 'b' { 3 }.size, 3)
+end
+
+function TestSpec:test_curried_without_table()
+   local r = region 'r' { u8 'a', u16 'b' }
+   lu.assertEquals(r.byname.b.off, 1)
+   lu.assertEquals(r.size, 3)
+end
+
+function TestSpec:test_sequential_layout_and_at()
+   local r = region 'r' { u8 'a' {}, u32 'b' {}, u16 'c' { at = 0x10 }, u8 'd' {} }
+   lu.assertEquals(r.byname.a.off, 0)
+   lu.assertEquals(r.byname.b.off, 1)	-- no implicit alignment
+   lu.assertEquals(r.byname.c.off, 0x10)
+   lu.assertEquals(r.byname.d.off, 0x12)
+   lu.assertEquals(r.size, 0x13)
+end
+
+function TestSpec:test_explicit_size()
+   lu.assertEquals(region 'r' { size = 0x20, u32 'a' {} }.size, 0x20)
+   lu.assertErrorMsgContains('size 0x2 < content 0x4', function()
+      return region 'r' { size = 2, u32 'a' {} } end)
+end
+
+function TestSpec:test_arrays()
+   local a = u32 'a' { count = 4 }
+   lu.assertEquals(a.stride, 4)
+   lu.assertEquals(a.span, 16)
+   local b = u32 'b' { count = 3, stride = 0x10 }
+   lu.assertEquals(b.span, 0x24)
+   local r = region 'r' { b, u8 'c' {} }
+   lu.assertEquals(r.byname.c.off, 0x24)
+   lu.assertErrorMsgContains('stride 0x2 < size 0x4', function() return u32 'x' { count = 2, stride = 2 } end)
+   lu.assertErrorMsgContains('stride without count', function() return u32 'x' { stride = 8 } end)
+   lu.assertErrorMsgContains('count must be', function() return u32 'x' { count = 0 } end)
+   lu.assertErrorMsgContains('count must be', function() return u32 'x' { count = 1.5 } end)
+end
+
+function TestSpec:test_bits()
+   local r = u32 'r' { bits 'a' { 3 }, bits 'b' { 7, 4 }, bits 'c' { 8, 31 } }
+   lu.assertEquals({ r.byname.a.lo, r.byname.a.hi, r.byname.a.nbits }, { 3, 3, 1 })
+   lu.assertEquals({ r.byname.b.lo, r.byname.b.hi }, { 4, 7 })
+   lu.assertEquals(r.byname.c.nbits, 24)
+   lu.assertEquals(u64 'q' { bits 'top' { 63 } }.byname.top.lo, 63)
+end
+
+function TestSpec:test_precious_bit_marks_register()
+   lu.assertTrue(u32 'r' { bits 'a' { 0, precious = true } }._bprecious)
+   lu.assertNil(u32 'r' { bits 'a' { 0 } }._bprecious)
+end
+
+function TestSpec:test_enum_reverse()
+   local b = bits 'm' { 0, 1, enum = { [0] = 'off', 'on' } }
+   lu.assertEquals(b._rev, { off = 0, on = 1 })
+end
+
+function TestSpec:test_errors()
+   local cases = {
+      { "unknown attribute 'acess'", function() return u32 'x' { acess = 'ro' } end },
+      { "unknown attribute 'enum'", function() return region 'x' { enum = {} } end },
+      { "unknown attribute 'size'", function() return u32 'x' { size = 4 } end },
+      { "unknown attribute 'at'", function() return bits 'x' { 0, at = 1 } end },
+      { "unknown attribute 'volatile'", function() return bits 'x' { 0, volatile = false } end },
+      { 'access must be', function() return u8 'x' { access = 'r' } end },
+      { 'endian must be le, be or native', function() return u8 'x' { endian = 'big' } end },
+      { "invalid field name '1x'", function() return u8 '1x' {} end },
+      { "invalid field name 'a.b'", function() return u8 'a.b' {} end },
+      { 'expected attribute table', function() return u8 'x' (5) end },
+      { 'overlaps another bitfield', function() return u32 'x' { bits 'a' { 0, 3 }, bits 'b' { 3 } } end },
+      { 'bit 8 beyond u8', function() return u8 'x' { bits 'a' { 8 } } end },
+      { 'bits on a float', function() return f32 'x' { bits 'a' { 0 } } end },
+      { 'expected {lo [, hi]}', function() return bits 'a' {} end },
+      { 'expected {lo [, hi]}', function() return bits 'a' { -1 } end },
+      { 'expected {length}', function() return str 's' {} end },
+      { 'expected {length}', function() return bytes 'b' { 0 } end },
+      { 'overlaps previous', function() return region 'r' { u32 'a' {}, u32 'b' { at = 2 } } end },
+      { "duplicate field 'a'", function() return region 'r' { u32 'a' {}, u8 'a' {} } end },
+      { "duplicate field 'a'", function() return u32 'r' { bits 'a' { 0 }, bits 'a' { 1 } } end },
+      { 'bits must be inside a register', function() return region 'r' { bits 'a' { 0 } } end },
+      { 'only bits allowed', function() return u32 'r' { u8 'a' {} } end },
+      { 'not a memspec node', function() return region 'r' { {} } end },
+   }
+   for _, c in ipairs(cases) do lu.assertErrorMsgContains(c[1], c[2]) end
+end
+
+function TestSpec:test_attribute_values()
+   local cases = {
+      { "at must be a non-negative integer, got 0x10", function() return u8 'x' { at = '0x10' } end },
+      { 'at must be a non-negative integer, got -1', function() return u8 'x' { at = -1 } end },
+      { 'at must be a non-negative integer, got 1.5', function() return u8 'x' { at = 1.5 } end },
+      { 'size must be a non-negative integer', function() return region 'r' { size = 'big' } end },
+      { 'stride must be a non-negative integer', function() return u8 'x' { count = 2, stride = true } end },
+      { 'reset must be an integer', function() return u8 'x' { reset = '0' } end },
+      { 'volatile must be a boolean, got no', function() return u8 'x' { volatile = 'no' } end },
+      { 'precious must be a boolean, got 1', function() return u8 'x' { precious = 1 } end },
+      { 'reserved must be a boolean', function() return bits 'x' { 0, reserved = 'yes' } end },
+      { 'doc must be a string', function() return u8 'x' { doc = 5 } end },
+      { 'enum must be a table', function() return u8 'x' { enum = 'a' } end },
+      { 'enum must map integers to strings', function() return u8 'x' { enum = { a = 1 } } end },
+      { 'enum must map integers to strings', function() return u8 'x' { enum = { [0] = 5 } } end },
+      { "duplicate enum name 'on'", function() return u8 'x' { enum = { [0] = 'on', 'on' } } end },
+      { 'decode must be a function', function() return u8 'x' { decode = 'tostring' } end },
+      { 'encode must be a function', function() return bits 'x' { 0, encode = {} } end },
+      { 'access must be ro, rw or wo, got r', function() return u8 'x' { access = 'r' } end },
+   }
+   for _, c in ipairs(cases) do lu.assertErrorMsgContains(c[1], c[2]) end
+end
+
+function TestSpec:test_positional_values()
+   local cases = {
+      { 'expected at most 2 positional values, got 3', function() return bits 'a' { 0, 3, 5 } end },
+      { 'expected at most 1 positional values, got 2', function() return str 's' { 4, 8 } end },
+      { 'expected at most 1 positional values', function() return bytes 'b' { 4, u8 'x' {} } end },
+      { 'positional values must not have holes', function() return bits 'a' { [1] = 0, [3] = 2 } end },
+      { 'positional values must not have holes', function() return region 'r' { u8 'a' {}, [5] = u8 'b' {} } end },
+      { 'positional values must not have holes', function() return u32 'r' { [2] = bits 'a' { 0 } } end },
+      { 'positional values must not have holes', function() return region 'r' { [1.5] = u8 'a' {} } end },
+      { 'empty region without size', function() return region 'r' {} end },
+   }
+   for _, c in ipairs(cases) do lu.assertErrorMsgContains(c[1], c[2]) end
+   lu.assertEquals(region 'r' { size = 4 }.size, 4)
+end
+
+function TestSpec:test_method_names_reserved()
+   for _, m in ipairs({ 'tolua', 'fromlua', 'dump', 'pp', 'cstruct', 'fields',
+			'lookup', 'refresh' }) do
+      lu.assertErrorMsgContains('clashes with a method', function() return u8(m) {} end)
+      lu.assertErrorMsgContains('clashes with a method', function() return bits(m) { 0 } end)
+   end
+end
+
+------------------------------------------------------------------------
+TestRead = {}
+
+function TestRead:test_unsigned_le()
+   local o = obj(region 'r' { u8 'a', u16 'b', u32 'c', u64 'd' },
+		 '\xab' .. string.pack('<I2I4i8', 0xbeef, 0xdeadbeef, -2))
+   lu.assertEquals(o.a, 0xab)
+   lu.assertEquals(o.b, 0xbeef)
+   lu.assertEquals(o.c, 0xdeadbeef)
+   lu.assertEquals(o.d, -2)	-- u64 with bit 63 set wraps in a Lua integer
+end
+
+function TestRead:test_big_endian()
+   local o = obj(region 'r' { endian = 'be', u16 'a', u32 'b', u64 'c', u8 'd' },
+		 string.pack('>I2I4I8B', 0x0102, 0x01020304, 0x0102030405060708, 7))
+   lu.assertEquals(o.a, 0x0102)
+   lu.assertEquals(o.b, 0x01020304)
+   lu.assertEquals(o.c, 0x0102030405060708)
+   lu.assertEquals(o.d, 7)
+end
+
+function TestRead:test_endian_override()
+   local o = obj(region 'r' { endian = 'be', u16 'a' { endian = 'le' } }, '\1\2')
+   lu.assertEquals(o.a, 0x0201)
+end
+
+function TestRead:test_signed()
+   local o = obj(region 'r' { s8 'a', s16 'b', s32 'c', s64 'd', s8 'e' },
+		 string.pack('<i1i2i4i8i1', -1, -300, -70000, math.mininteger, 127))
+   lu.assertEquals(o.a, -1)
+   lu.assertEquals(o.b, -300)
+   lu.assertEquals(o.c, -70000)
+   lu.assertEquals(o.d, math.mininteger)
+   lu.assertEquals(o.e, 127)
+end
+
+function TestRead:test_float()
+   local o = obj(region 'r' { f32 'a', f64 'b', f32 'c' { endian = 'be' } },
+		 string.pack('<f<d>f', 1.5, -2.25, 3.0))
+   lu.assertEquals(o.a, 1.5)
+   lu.assertEquals(o.b, -2.25)
+   lu.assertEquals(o.c, 3.0)
+end
+
+function TestRead:test_str_bytes()
+   local o = obj(region 'r' { str 'a' { 6 }, str 'b' { 3 }, bytes 'c' { 3 } },
+		 'ab\0cd\0' .. 'xyz' .. '\0\1\255')
+   lu.assertEquals(o.a, 'ab')	-- cut at the first NUL
+   lu.assertEquals(o.b, 'xyz')
+   lu.assertEquals(o.c, '\0\1\255')
+end
+
+function TestRead:test_bits_and_enum()
+   local o = obj(u32 'r' {
+      bits 'a' { 0 },
+      bits 'm' { 4, 5, enum = { [0] = 'off', 'irq' } },
+      bits 'top' { 24, 31 },
+   }, string.pack('<I4', 0xa5000031))
+   lu.assertEquals(o.a, 1)
+   lu.assertEquals(o.m, 3)	-- not in enum: number
+   lu.assertEquals(o.top, 0xa5)
+   lu.assertEquals(o(), 0xa5000031)
+end
+
+function TestRead:test_u64_high_bits()
+   local o = obj(u64 'r' { bits 'hi' { 60, 63 }, bits 'lo' { 0, 3 } }, string.pack('<i8', -1))
+   lu.assertEquals(o.hi, 0xf)
+   lu.assertEquals(o.lo, 0xf)
+end
+
+function TestRead:test_decode()
+   local o = obj(region 'r' {
+      u16 'mv' { decode = function(v) return v / 1000 end },
+      u32 'r' { bits 'x' { 0, 7, decode = function(v) return v * 2 end } },
+   }, string.pack('<I2I4', 1500, 21))
+   lu.assertEquals(o.mv, 1.5)
+   lu.assertEquals(o.r.x, 42)
+end
+
+function TestRead:test_arrays()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertEquals(#soc.uart, 4)
+   lu.assertEquals(soc.uart[1].ier.mode, 'dma')
+   lu.assertEquals(soc.uart[0].ier.mode, 'off')
+   lu.assertErrorMsgContains('index 4 out of range [0, 4)', function() return soc.uart[4] end)
+   lu.assertErrorMsgContains('index -1 out of range', function() return soc.uart[-1] end)
+   lu.assertErrorMsgContains('index 1.5 out of range', function() return soc.uart[1.5] end)
+   lu.assertErrorMsgContains('index x out of range', function() return soc.uart.x end)
+end
+
+function TestRead:test_scalar_array()
+   local o = obj(region 'r' { u16 'v' { count = 3, stride = 4 } },
+		 string.pack('<I4I4I2', 1, 2, 3))
+   lu.assertEquals(#o.v, 3)
+   lu.assertEquals({ o.v[0], o.v[1], o.v[2] }, { 1, 2, 3 })
+end
+
+function TestRead:test_top_level_array_and_base()
+   local o = ms.new(u32 'r' { count = 2, bits 'a' { 0, 7 } },
+		    buf(string.pack('<I4I4I4', 9, 7, 5)), 4)
+   lu.assertEquals(#o, 2)
+   lu.assertEquals(o[0].a, 7)
+   lu.assertEquals(o[1].a, 5)
+end
+
+function TestRead:test_values()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertEquals(soc.uart[1].ier.erbfi, 1)
+   lu.assertEquals(soc.uart[1].ier(), 0x21)
+   lu.assertEquals(soc.cfg.div, 10)
+   lu.assertEquals(soc.cfg.id, 0x42)
+   lu.assertEquals(soc.ver, 0x0102)
+   lu.assertEquals(soc.temp, -10)
+end
+
+function TestRead:test_precious_explicit_read()
+   local be = logged(soc_mem())
+   local soc = ms.new(soc_spec(), be)
+   lu.assertEquals(soc.uart[1].rbr, 0x41)
+   lu.assertEquals(soc.uart[1].lsr.oe, 1)
+   lu.assertEquals(be:reads(0x100), 1)
+end
+
+function TestRead:test_errors()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertErrorMsgContains("soc: no field 'nope'", function() return soc.nope end)
+   lu.assertErrorMsgContains("soc.uart[1].ier: no field 'x'", function() return soc.uart[1].ier.x end)
+   lu.assertErrorMsgContains('soc.uart[0].thr: write-only', function() return soc.uart[0].thr end)
+   lu.assertErrorMsgContains('not a register', function() return soc.uart[0]() end)
+   lu.assertErrorMsgContains('not a register', function() return soc.uart() end)
+   local o = obj(u32 'r' { bits 'w' { 0, access = 'wo' } }, zeros(4))
+   lu.assertErrorMsgContains('r.w: write-only', function() return o.w end)
+   local b = obj(region 'r' { u32 'a' {}, u32 'b' {} }, zeros(4))
+   lu.assertErrorMsgContains('out of range', function() return b.b end)
+end
+
+function TestRead:test_lookup()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertEquals(soc:lookup('uart[1].ier.mode'), 'dma')
+   lu.assertEquals(soc:lookup('.uart[1].ier.mode'), 'dma')
+   lu.assertEquals(soc:lookup('cfg.div'), 10)
+   lu.assertEquals(soc:lookup('temp'), -10)
+   lu.assertIs(soc:lookup(''), soc)
+   lu.assertEquals(soc.uart:lookup('[1].ier.erbfi'), 1)
+   lu.assertEquals(tostring(soc:lookup('uart[2].ier')), 'memspec u32 soc.uart[2].ier @0x204')
+   lu.assertErrorMsgContains("bad path 'uart[x]'", function() return soc:lookup('uart[x]') end)
+   lu.assertErrorMsgContains("no field 'nope'", function() return soc:lookup('uart[1].nope') end)
+end
+
+function TestRead:test_tostring()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertEquals(tostring(soc), 'memspec region soc @0x0')
+   lu.assertEquals(tostring(soc.uart), 'memspec region soc.uart @0x0')
+   lu.assertEquals(tostring(soc.uart[3]), 'memspec region soc.uart[3] @0x300')
+end
+
+------------------------------------------------------------------------
+TestEndian = {}
+
+local function rev(e) return e == 'le' and 'be' or 'le' end
+
+function TestEndian:test_native_follows_backend()
+   local spec = region 'r' { u16 'a', u32 'b' { bits 'x' { 0, 7 } }, s16 'c', f32 'f' }
+   for _, e in ipairs({ 'le', 'be' }) do
+      local p = e == 'le' and '<' or '>'
+      local be = ms.buffer(string.pack(p .. 'I2I4i2f', 0x0102, 0x11223344, -5, 2.5), e)
+      local o = ms.new(spec, be)
+      lu.assertEquals({ o.a, o.b(), o.b.x, o.c, o.f }, { 0x0102, 0x11223344, 0x44, -5, 2.5 }, e)
+      o.a = 0x0a0b
+      o.b.x = 0x55
+      lu.assertEquals(be:tostring():sub(1, 6), string.pack(p .. 'I2I4', 0x0a0b, 0x11223355), e)
+   end
+end
+
+function TestEndian:test_explicit_swaps_only_when_different()
+   for _, e in ipairs({ 'le', 'be' }) do
+      local o = ms.new(region 'r' { u16 'same' { endian = e }, u16 'other' { endian = rev(e) } },
+		       ms.buffer('\1\2\1\2', e))
+      local nat = e == 'le' and 0x0201 or 0x0102
+      lu.assertEquals(o.same, nat, e)
+      lu.assertEquals(o.other, ((nat & 0xff) << 8) | (nat >> 8), e)
+   end
+end
+
+function TestEndian:test_inherited_and_overridden()
+   local o = obj(region 'r' { endian = 'be', u16 'a', u16 'b' { endian = 'native' },
+			      region 'sub' { u16 'c' } }, '\1\2\1\2\1\2')
+   lu.assertEquals(o.a, 0x0102)
+   lu.assertEquals(o.b, 0x0201)	-- buffer is le
+   lu.assertEquals(o.sub.c, 0x0102)
+end
+
+function TestEndian:test_u64_and_float_swap()
+   local o, be = obj(region 'r' { endian = 'be', u64 'q', f64 'd' },
+		     string.pack('>i8>d', 0x0102030405060708, -1.25))
+   lu.assertEquals(o.q, 0x0102030405060708)
+   lu.assertEquals(o.d, -1.25)
+   o.d = 3.5
+   lu.assertEquals(be:tostring():sub(9), string.pack('>d', 3.5))
+end
+
+function TestEndian:test_backend_defaults()
+   lu.assertTrue(ms.host_endian == 'le' or ms.host_endian == 'be')
+   lu.assertEquals(ms.buffer('').endian, ms.host_endian)
+   lu.assertEquals(ms.mmap({}).endian, ms.host_endian)
+   lu.assertErrorMsgContains('buffer: endian must be le or be', function() ms.buffer('', 'native') end)
+   -- custom backend without endian: host order
+   local raw = { read = function() return 0x0102 end, write = function() end }
+   local o = ms.new(region 'r' { u16 'n', u16 'h' { endian = ms.host_endian },
+				 u16 'x' { endian = rev(ms.host_endian) } }, raw)
+   lu.assertEquals({ o.n, o.h, o.x }, { 0x0102, 0x0102, 0x0201 })
+end
+
+function TestEndian:test_strings_not_swapped()
+   local o = obj(region 'r' { endian = 'be', str 's' { 4 }, bytes 'b' { 2 } }, 'abcd\1\2')
+   lu.assertEquals(o.s, 'abcd')
+   lu.assertEquals(o.b, '\1\2')
+end
+
+function TestEndian:test_pp_shows_explicit_only()
+   local s = ms.pps(region 'r' { u16 'a' { endian = 'native' }, u16 'b' { endian = 'be' } })
+   lu.assertStrContains(s, 'a                              0x000000 u16\n')
+   lu.assertStrContains(s, 'b                              0x000002 u16      be')
+end
+
+------------------------------------------------------------------------
+TestWrite = {}
+
+function TestWrite:test_scalars()
+   local o, be = obj(region 'r' { u8 'a', u16 'b', u32 'c', u64 'd', s16 'e',
+				   f32 'f', f64 'g' }, zeros(29))
+   o.a, o.b, o.c, o.d, o.e, o.f, o.g = 0xff, 0xbeef, 0xdeadbeef, -1, -2, 0.5, 1e300
+   lu.assertEquals(be:tostring(), string.pack('<BI2I4i8i2fd', 0xff, 0xbeef,
+					      0xdeadbeef, -1, -2, 0.5, 1e300))
+   lu.assertEquals({ o.a, o.b, o.c, o.d, o.e, o.f, o.g },
+		   { 0xff, 0xbeef, 0xdeadbeef, -1, -2, 0.5, 1e300 })
+end
+
+function TestWrite:test_ranges()
+   local o = obj(region 'r' { u8 'a', s8 'b', u32 'c' { bits 'x' { 0, 2 } } }, zeros(6))
+   o.a = -1	-- signed range accepted, stored as two's complement
+   lu.assertEquals(o.a, 0xff)
+   o.b = 0xff
+   lu.assertEquals(o.b, -1)
+   lu.assertErrorMsgContains('r.a: value 256 does not fit 8 bits', function() o.a = 256 end)
+   lu.assertErrorMsgContains('does not fit 8 bits', function() o.a = -129 end)
+   lu.assertErrorMsgContains('r.c.x: value 8 does not fit 3 bits', function() o.c.x = 8 end)
+   lu.assertErrorMsgContains('expected integer, got 1.5', function() o.a = 1.5 end)
+   lu.assertErrorMsgContains('expected integer, got x', function() o.a = 'x' end)
+   o.a = 2.0	-- integral float is fine
+   lu.assertEquals(o.a, 2)
+end
+
+function TestWrite:test_float_errors()
+   local o = obj(f32 'f' { count = 1 }, zeros(4))
+   lu.assertErrorMsgContains('expected number', function() o[0] = 'x' end)
+end
+
+function TestWrite:test_big_endian()
+   local o, be = obj(region 'r' { endian = 'be', u16 'a', u32 'b' { bits 'x' { 0, 7 } } }, zeros(6))
+   o.a = 0x0102
+   o.b.x = 0x55
+   lu.assertEquals(be:tostring(), '\1\2\0\0\0\x55')
+end
+
+function TestWrite:test_str_bytes()
+   local o, be = obj(region 'r' { str 's' { 4 }, bytes 'b' { 2 } }, string.rep('x', 6))
+   o.s = 'ab'
+   o.b = '\1'
+   lu.assertEquals(be:tostring(), 'ab\0\0\1\0')
+   o.s = 'abcd'
+   lu.assertEquals(o.s, 'abcd')
+   lu.assertErrorMsgContains('r.s: expected string of at most 4 bytes', function() o.s = 'abcde' end)
+   lu.assertErrorMsgContains('expected string', function() o.s = 5 end)
+end
+
+function TestWrite:test_enum_and_encode()
+   local o = obj(region 'r' {
+      u8 'm' { enum = { [0] = 'off', 'on' } },
+      u16 'mv' { decode = function(v) return v / 1000 end,
+		 encode = function(v) return math.floor(v * 1000 + 0.5) end },
+   }, zeros(3))
+   o.m = 'on'
+   lu.assertEquals(o.m, 'on')
+   o.m = 0	-- raw numbers still accepted
+   lu.assertEquals(o.m, 'off')
+   lu.assertErrorMsgContains("r.m: unknown enum value 'maybe'", function() o.m = 'maybe' end)
+   o.mv = 1.5
+   lu.assertEquals(o.mv, 1.5)
+end
+
+function TestWrite:test_rmw()
+   local o, be = obj(u32 'r' { bits 'a' { 0 }, bits 'b' { 4, 7 } }, string.pack('<I4', 0xffff0000))
+   o.b = 5
+   lu.assertEquals(be:read(0, 4), 0xffff0050)	-- unnamed bits preserved
+   o.a = 1
+   lu.assertEquals(be:read(0, 4), 0xffff0051)
+end
+
+function TestWrite:test_raw_write()
+   local o, be = obj(u32 'r' { bits 'a' { 0 } }, zeros(4))
+   o(0xdeadbeef)
+   lu.assertEquals(be:read(0, 4), 0xdeadbeef)
+   lu.assertErrorMsgContains('does not fit 32 bits', function() o(1 << 32) end)
+   o:fromlua(7)	-- integer to a register with bits is a raw write
+   lu.assertEquals(o(), 7)
+end
+
+function TestWrite:test_read_only()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertErrorMsgContains('soc.uart[0].rbr: read-only', function() soc.uart[0].rbr = 1 end)
+   lu.assertErrorMsgContains('soc.uart[0].lsr.dr: read-only', function() soc.uart[0].lsr.dr = 1 end)
+   lu.assertErrorMsgContains('soc.uart[0].lsr: read-only', function() soc.uart[0].lsr(1) end)
+   lu.assertErrorMsgContains('soc.cfg.id: read-only', function() soc.cfg.id = 1 end)
+   local ro = obj(region 'r' { access = 'ro', u8 'a' }, zeros(1))
+   lu.assertErrorMsgContains('r.a: read-only', function() ro.a = 1 end)
+end
+
+function TestWrite:test_ro_bit_written_back_unchanged()
+   local soc, be = obj(soc_spec(), soc_mem())
+   soc.cfg.div = 0x33
+   lu.assertEquals(be:read(0x400, 4), 0x00423301)
+end
+
+function TestWrite:test_precious()
+   local o, be = obj(u32 'st' { precious = true, bits 'a' { 0 }, bits 'b' { 1, 31 } }, zeros(4))
+   lu.assertErrorMsgContains('st: read-modify-write of a precious register',
+			     function() o.a = 1 end)
+   o:fromlua({ a = 1, b = 3 })	-- all bits covered: no read needed
+   lu.assertEquals(be:read(0, 4), 7)
+   o(0)
+   lu.assertEquals(be:read(0, 4), 0)
+end
+
+function TestWrite:test_precious_full_write_does_not_read()
+   local be = logged(zeros(4))
+   local o = ms.new(u32 'st' { bits 'a' { 0, 15 }, bits 'b' { 16, 31, precious = true } }, be)
+   o:fromlua({ a = 1, b = 2 })
+   lu.assertEquals(be.log, { 'w@0=20001' })
+end
+
+function TestWrite:test_write_only_shadow()
+   local be = logged(zeros(4))
+   local o = ms.new(u32 'w' { access = 'wo', reset = 0xf0, bits 'a' { 0 }, bits 'b' { 4, 7 } }, be)
+   o.a = 1
+   o.b = 2
+   o(0x100)
+   o.a = 1
+   lu.assertEquals(be.log, { 'w@0=f1', 'w@0=21', 'w@0=100', 'w@0=101' })
+end
+
+function TestWrite:test_write_only_default_reset()
+   local o, be = obj(u32 'w' { access = 'wo', bits 'a' { 0 } }, string.pack('<I4', 0xff))
+   o.a = 1
+   lu.assertEquals(be:read(0, 4), 1)
+end
+
+function TestWrite:test_table_writes()
+   local soc, be = obj(soc_spec(), zeros(0x408))
+   soc.uart[2].ier = { mode = 'dma', erbfi = 1 }
+   lu.assertEquals(be:read(0x204, 4), 0x21)
+   soc.uart = { [0] = { ier = { mode = 'irq' } }, [3] = { ier = { erbfi = 1 } } }
+   lu.assertEquals(be:read(0x004, 4), 0x10)
+   lu.assertEquals(be:read(0x304, 4), 1)
+   soc.uart[1] = { ier = 5 }
+   lu.assertEquals(be:read(0x104, 4), 5)
+end
+
+function TestWrite:test_table_write_one_access_per_register()
+   local be = logged(zeros(0x408))
+   local soc = ms.new(soc_spec(), be)
+   soc.uart[2].ier = { mode = 'dma', erbfi = 1 }
+   lu.assertEquals(be.log, { 'r@204', 'w@204=21' })
+end
+
+function TestWrite:test_write_order_follows_spec()
+   local be = logged(zeros(3))
+   local o = ms.new(region 'r' { u8 'c', u8 'a', u8 'b' }, be)
+   o:fromlua({ a = 1, b = 2, c = 3 })
+   lu.assertEquals(be.log, { 'w@0=3', 'w@1=1', 'w@2=2' })
+end
+
+function TestWrite:test_scalar_array()
+   local o, be = obj(region 'r' { u8 'v' { count = 3 } }, zeros(3))
+   o.v[1] = 7
+   o.v = { [0] = 1, [2] = 3 }
+   lu.assertEquals(be:tostring(), '\1\7\3')
+end
+
+function TestWrite:test_table_write_errors()
+   local soc = obj(soc_spec(), zeros(0x408))
+   lu.assertErrorMsgContains("soc.uart[0].ier: no field 'foo'", function() soc.uart[0].ier = { foo = 1 } end)
+   lu.assertErrorMsgContains("soc: no field 'foo'", function() soc:fromlua({ foo = 1 }) end)
+   lu.assertErrorMsgContains('index 4 out of range', function() soc.uart = { [4] = {} } end)
+   lu.assertErrorMsgContains('expected table indexed 0..3', function() soc.uart = 1 end)
+   lu.assertErrorMsgContains('soc: unexpected number', function() soc:fromlua(1) end)
+   lu.assertErrorMsgContains('soc.uart[0].ier.mode: unknown enum', function()
+      soc.uart[0].ier = { mode = 'x' } end)
+end
+
+function TestWrite:test_failed_table_write_writes_nothing()
+   local be = logged(zeros(0x408))
+   local soc = ms.new(soc_spec(), be)
+   pcall(function() soc.uart[0].ier = { mode = 'dma', foo = 1 } end)
+   lu.assertEquals(be.log, {})
+end
+
+function TestWrite:test_lookup_write()
+   local soc, be = obj(soc_spec(), zeros(0x408))
+   soc:lookup('uart[3].ier.erbfi', 1)
+   lu.assertEquals(be:read(0x304, 4), 1)
+   soc:lookup('temp', -1)
+   lu.assertEquals(soc.temp, -1)
+end
+
+------------------------------------------------------------------------
+TestToLua = {}
+
+function TestToLua:test_default()
+   local soc = obj(soc_spec(), soc_mem())
+   local t = soc:tolua()
+   lu.assertEquals(t.uart[1], { ier = { erbfi = 1, mode = 'dma' } })
+   lu.assertEquals(t.uart[0], { ier = { erbfi = 0, mode = 'off' } })
+   lu.assertEquals(t.cfg, { en = 1, div = 10, id = 0x42 })
+   lu.assertEquals(t.ver, 0x0102)
+   lu.assertEquals(t.temp, -10)
+end
+
+function TestToLua:test_skips_precious_without_reading()
+   local be = logged(soc_mem())
+   local soc = ms.new(soc_spec(), be)
+   soc:tolua()
+   for i = 0, 3 do
+      lu.assertEquals(be:reads(i * 0x100), 0, 'rbr')
+      lu.assertEquals(be:reads(i * 0x100 + 0x14), 0, 'lsr')
+      lu.assertEquals(be:reads(i * 0x100 + 0x18), 0, 'thr')
+      lu.assertEquals(be:reads(i * 0x100 + 0x1c), 0, 'rsv')
+      lu.assertEquals(be:reads(i * 0x100 + 0x4), 1, 'ier')
+   end
+   lu.assertEquals(be:reads(0x400), 1)
+end
+
+function TestToLua:test_options()
+   local soc = obj(soc_spec(), soc_mem())
+   local t = soc:tolua({ precious = true })
+   lu.assertEquals(t.uart[1].rbr, 0x41)
+   lu.assertEquals(t.uart[1].lsr, { dr = 1, oe = 1 })
+   t = soc:tolua({ reserved = true })
+   lu.assertEquals(t.uart[1].rsv, 0)
+   lu.assertEquals(t.cfg.pad, 0)
+   t = soc:tolua({ raw = true })
+   lu.assertEquals(t.uart[1].ier.mode, 2)
+   t = soc:tolua({ access = 'rw' })
+   lu.assertEquals(t.cfg, { en = 1, div = 10 })
+   lu.assertNil(t.uart[1].lsr)
+   t = soc:tolua({ access = 'ro', precious = true })
+   lu.assertEquals(t.uart[1], { rbr = 0x41, lsr = { dr = 1, oe = 1 } })
+   lu.assertEquals(t.cfg, { id = 0x42 })
+end
+
+function TestToLua:test_filter_function()
+   local soc = obj(soc_spec(), soc_mem())
+   local seen = {}
+   local t = soc:tolua({ filter = function(spec, env)
+      seen[spec.name] = env.access
+      return spec.name == 'div' or spec.name == 'temp'
+   end })
+   lu.assertEquals(t, { cfg = { div = 10 }, temp = -10 })
+   lu.assertEquals(seen.id, 'ro')	-- env holds the inherited access
+   lu.assertEquals(seen.erbfi, 'rw')
+end
+
+function TestToLua:test_explicit_target_reads_precious()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertEquals(soc.uart[1].lsr:tolua(), { dr = 1, oe = 1 })
+   local arr = obj(u32 'v' { count = 2, precious = true }, string.pack('<I4I4', 1, 2))
+   lu.assertEquals(arr:tolua(), { [0] = 1, [1] = 2 })
+end
+
+function TestToLua:test_subtrees_and_scalars()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertEquals(soc.uart[1]:tolua(), { ier = { erbfi = 1, mode = 'dma' } })
+   lu.assertEquals(#soc.uart:tolua(), 3)	-- keys 0..3: # counts 1..3
+   lu.assertEquals(soc.uart:tolua()[0].ier.mode, 'off')
+   lu.assertEquals(soc.cfg:tolua(), { en = 1, div = 10, id = 0x42 })
+   local s = obj(u16 'x' {}, '\5\0')
+   lu.assertEquals(s:tolua(), 5)
+end
+
+function TestToLua:test_option_errors()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertErrorMsgContains("unknown option 'valueable'", function() soc:tolua({ valueable = true }) end)
+   lu.assertErrorMsgContains("unknown option 'acces'", function() soc:dump({ acces = 'rw' }) end)
+   lu.assertErrorMsgContains("unknown option 'x'", function() ms.dumps(soc, { x = 1 }) end)
+   lu.assertErrorMsgContains('option access must be ro, rw or wo', function() soc:tolua({ access = 'r' }) end)
+   lu.assertErrorMsgContains('option filter must be a function', function() soc:tolua({ filter = true }) end)
+   lu.assertErrorMsgContains('options must be a table', function() soc:tolua('rw') end)
+end
+
+function TestToLua:test_empty_is_nil()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertNil(soc:tolua({ filter = function() return false end }))
+   lu.assertNil(obj(u32 'w' { access = 'wo' }, zeros(4)):tolua())
+   lu.assertNil(obj(region 'r' { reserved = true, u8 'a' }, zeros(1)):tolua())
+end
+
+function TestToLua:test_roundtrip()
+   local src = obj(soc_spec(), soc_mem())
+   local saved = src:tolua({ access = 'rw' })
+   local dst, be = obj(soc_spec(), zeros(0x408))
+   dst:fromlua(saved)
+   lu.assertEquals(dst:tolua({ access = 'rw' }), saved)
+   lu.assertEquals(dst.cfg.id, 0)	-- ro not written
+   lu.assertEquals(be:read(0x100, 4), 0)	-- precious not touched
+end
+
+function TestToLua:test_roundtrip_raw()
+   local src = obj(soc_spec(), soc_mem())
+   local dst = obj(soc_spec(), zeros(0x408))
+   dst:fromlua(src:tolua({ access = 'rw', raw = true }))
+   lu.assertEquals(dst.uart[1].ier.mode, 'dma')
+end
+
+function TestToLua:test_fromlua_rejects_ro()
+   local src = obj(soc_spec(), soc_mem())
+   local dst = obj(soc_spec(), zeros(0x408))
+   lu.assertErrorMsgContains('read-only', function() dst:fromlua(src:tolua()) end)
+end
+
+function TestToLua:test_eeprom()
+   local function mac(s) return (s:gsub('.', function(c) return ('%02x:'):format(c:byte()) end):sub(1, -2)) end
+   local spec = region 'board' { endian = 'be',
+      str 'magic' { 4 },
+      u16 'version',
+      str 'serial' { 8 },
+      bytes 'mac' { 6, decode = mac },
+      f32 'gain' { endian = 'le' },
+      u32 'crc',
+   }
+   local img = 'BRD1' .. string.pack('>I2', 3) .. 'SN123\0\0\0' .. '\0\17\34\51\68\85'
+      .. string.pack('<f', 1.5) .. string.pack('>I4', 0xdeadbeef)
+   local ee, be = obj(spec, img)
+   lu.assertEquals(ee:tolua(), { magic = 'BRD1', version = 3, serial = 'SN123',
+				 mac = '00:11:22:33:44:55', gain = 1.5, crc = 0xdeadbeef })
+   ee:fromlua({ serial = 'X9', version = 4 })
+   lu.assertEquals(be:tostring():sub(5, 14), '\0\4X9\0\0\0\0\0\0')
+end
+
+------------------------------------------------------------------------
+TestVolatile = {}
+
+function TestVolatile:test_default_rereads()
+   local be = logged(soc_mem())
+   local soc = ms.new(soc_spec(), be)
+   local _ = soc.uart[1].ier.erbfi, soc.uart[1].ier.mode
+   lu.assertEquals(be:reads(0x104), 2)
+end
+
+function TestVolatile:test_nonvolatile_caches()
+   local be = logged(soc_mem())
+   local soc = ms.new(soc_spec(), be)
+   local _ = soc.cfg.en, soc.cfg.div, soc.cfg.id, soc.cfg()
+   lu.assertEquals(be:reads(0x400), 1)
+   be.be:write(0x400, 4, 0)	-- change behind its back
+   lu.assertEquals(soc.cfg.div, 10)
+   soc:refresh()
+   lu.assertEquals(soc.cfg.div, 0)
+   lu.assertEquals(be:reads(0x400), 2)
+end
+
+function TestVolatile:test_write_updates_cache()
+   local be = logged(soc_mem())
+   local soc = ms.new(soc_spec(), be)
+   soc.cfg.div = 0x33	-- reads once for rmw, then caches the result
+   lu.assertEquals(soc.cfg.div, 0x33)
+   lu.assertEquals(soc.cfg(), 0x00423301)
+   lu.assertEquals(be:reads(0x400), 1)
+end
+
+function TestVolatile:test_inherited_and_overridden()
+   local be = logged(zeros(8))
+   local o = ms.new(region 'r' { volatile = false, u32 'a', u32 'b' { volatile = true } }, be)
+   local _ = o.a, o.a, o.b, o.b
+   lu.assertEquals(be:reads(0), 1)
+   lu.assertEquals(be:reads(4), 2)
+end
+
+function TestVolatile:test_refresh_from_any_object()
+   local be = logged(soc_mem())
+   local soc = ms.new(soc_spec(), be)
+   local _ = soc.cfg.en
+   soc.uart[0]:refresh()	-- cache is per ms.new() tree
+   _ = soc.cfg.en
+   lu.assertEquals(be:reads(0x400), 2)
+end
+
+------------------------------------------------------------------------
+TestFields = {}
+
+function TestFields:test_region()
+   local be = logged(soc_mem())
+   local soc = ms.new(soc_spec(), be)
+   local got = {}
+   for name, info in pairs(soc.uart[1]) do
+      got[#got + 1] = ('%s:%x:%s:%s'):format(name, info.off, info.access, tostring(info.precious))
+   end
+   lu.assertEquals(got, { 'rbr:100:ro:true', 'ier:104:rw:false', 'lsr:114:ro:true',
+			  'thr:118:wo:false', 'rsv:11c:rw:false' })
+   lu.assertEquals(be.log, {})
+end
+
+function TestFields:test_bits_and_info()
+   local soc = obj(soc_spec(), soc_mem())
+   local got = {}
+   for name, info in soc.cfg:fields() do got[name] = info end
+   lu.assertEquals(got.div.lo, 8)
+   lu.assertEquals(got.div.hi, 15)
+   lu.assertEquals(got.id.access, 'ro')
+   lu.assertTrue(got.pad.reserved)
+   local soc2 = obj(soc_spec(), soc_mem())
+   for name, info in soc2:fields() do
+      if name == 'uart' then lu.assertEquals(info.count, 4) end
+   end
+end
+
+function TestFields:test_array()
+   local soc = obj(soc_spec(), soc_mem())
+   local got = {}
+   for i, info in pairs(soc.uart) do got[#got + 1] = ('%d:%x'):format(i, info.off) end
+   lu.assertEquals(got, { '0:0', '1:100', '2:200', '3:300' })
+end
+
+function TestFields:test_scalar_has_none()
+   local o = obj(u32 'x' {}, zeros(4))
+   for _ in pairs(o) do lu.fail('unexpected field') end
+end
+
+------------------------------------------------------------------------
+TestDump = {}
+
+function TestDump:test_format()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertEquals(ms.dumps(soc.uart[1]), table.concat({
+      'uart[1]',
+      '  rbr                            <precious, not read>',
+      '  ier                            = 0x00000021',
+      '    erbfi                        = 1',
+      '    mode                         = dma (0x2)',
+      '  lsr                            <precious, not read>',
+   }, '\n'))
+end
+
+function TestDump:test_values()
+   local o = obj(region 'r' {
+      u16 'h', s8 'n', f32 'f', str 's' { 3 }, bytes 'b' { 2 },
+      u32 'r' { bits 'small' { 0, 3 }, bits 'big' { 4, 11 } },
+   }, string.pack('<I2i1f', 0xab, -3, 0.5) .. 'hi\0' .. '\1\255' .. string.pack('<I4', 0xab9))
+   local d = ms.dumps(o)
+   lu.assertStrContains(d, 'h                              = 0x00ab')
+   lu.assertStrContains(d, 'n                              = -3 (0xfd)')
+   lu.assertStrContains(d, 'f                              = 0.5 (0x3f000000)')
+   lu.assertStrContains(d, 's                              = "hi"')
+   lu.assertStrContains(d, 'b                              = 01ff')
+   lu.assertStrContains(d, 'small                        = 9')
+   lu.assertStrContains(d, 'big                          = 0xab')
+end
+
+function TestDump:test_options_and_print()
+   local soc = obj(soc_spec(), soc_mem())
+   lu.assertStrContains(ms.dumps(soc, { precious = true }), 'rbr                        = 0x00000041')
+   lu.assertEquals(ms.dumps(soc, { filter = function() return false end }), '')
+   local out = {}
+   local print0 = print
+   print = function(s) out[#out + 1] = s end
+   soc.cfg:dump()
+   print = print0
+   lu.assertEquals(out[1], ms.dumps(soc.cfg))
+   lu.assertStrContains(out[1], 'cfg                              = 0x00420a01')
+end
+
+------------------------------------------------------------------------
+TestPP = {}
+
+function TestPP:test_structure()
+   lu.assertEquals(ms.pps(uart_t('uart', { count = 2 })), table.concat({
+      'uart[2]                          0x000000 {0x20}   stride=0x100',
+      '  rbr                            0x000000 u32      ro precious',
+      '  ier                            0x000004 u32',
+      '    erbfi                                 [0]',
+      '    mode                                  [5:4]    enum',
+      '  lsr                            0x000014 u32      ro precious',
+      '    dr                                    [0]',
+      '    oe                                    [1]      precious',
+      '  thr                            0x000018 u32      wo',
+      '  rsv                            0x00001c u32      reserved',
+   }, '\n'))
+end
+
+function TestPP:test_object_offsets_and_attrs()
+   local soc = obj(soc_spec(), soc_mem())
+   local s = ms.pps(soc.uart[2])
+   lu.assertStrContains(s, 'ier                            0x000204 u32')
+   local o = obj(region 'r' { str 's' { 4, doc = 'name' }, u8 'v' { endian = 'be', decode = tostring } }, zeros(5))
+   s = ms.pps(o)
+   lu.assertStrContains(s, 's                              0x000000 str[4]   -- name')
+   lu.assertStrContains(s, 'v                              0x000004 u8       be decode')
+end
+
+------------------------------------------------------------------------
+TestCStruct = {}
+
+local CC = io.popen('command -v cc'):read('l')
+
+local function compile(src)
+   local base = os.tmpname()
+   local f = assert(io.open(base .. '.c', 'w'))
+   f:write('#include <stdint.h>\n#include <stddef.h>\n', src)
+   f:close()
+   local log = base .. '.log'
+   local ok = os.execute(('cc -std=c11 -Wall -Werror -o %s %s.c >%s 2>&1 && %s')
+			 :format(base, base, log, base))
+   local msg = io.open(log):read('a')
+   os.remove(base .. '.c'); os.remove(base); os.remove(log)
+   return ok, msg
+end
+
+function TestCStruct:test_text()
+   lu.assertEquals(ms.cstruct(u32 'r' { bits 'a' { 1 }, bits 'b' { 4, 5, access = 'ro' } }), table.concat({
+      '/* bitfield order: GCC on a little-endian host */',
+      'union {',
+      '\tuint32_t raw;',
+      '\tstruct {',
+      '\t\tuint32_t :1;',
+      '\t\tuint32_t a:1;',
+      '\t\tuint32_t :2;',
+      '\t\tuint32_t b:2;\t/* ro */',
+      '\t\tuint32_t :26;',
+      '\t};',
+      '} r;',
+   }, '\n') .. '\n')
+   lu.assertEquals(ms.cstruct(u16 'x' {}), 'uint16_t x;\n')
+   lu.assertEquals(ms.cstruct(str 's' { 4, count = 2 }), 'char s[2][4];\n')
+end
+
+function TestCStruct:test_padding_error()
+   local r = region 'r' { u32 'a' { count = 2, stride = 8 }, u32 'b' {} }
+   lu.assertErrorMsgContains('r.b lies in the stride padding', function() ms.cstruct(r) end)
+end
+
+function TestCStruct:test_compiles_and_matches_layout()
+   lu.skipIf(not CC, 'no C compiler')
+   local ee = region 'ee' { str 'magic' { 4 }, bytes 'mac' { 6, count = 2 }, f64 'g' { at = 0x10 } }
+   local ok, msg = compile(ms.cstruct(soc_spec()) .. ms.cstruct(ee) .. [[
+_Static_assert(sizeof(struct soc) == 0x408, "soc size");
+_Static_assert(offsetof(struct soc, uart[1].ier) == 0x104, "ier");
+_Static_assert(offsetof(struct soc, uart[1].lsr) == 0x114, "lsr");
+_Static_assert(offsetof(struct soc, uart[3].rsv) == 0x31c, "rsv");
+_Static_assert(offsetof(struct soc, cfg) == 0x400, "cfg");
+_Static_assert(offsetof(struct soc, ver) == 0x404, "ver");
+_Static_assert(offsetof(struct soc, temp) == 0x406, "temp");
+_Static_assert(offsetof(struct ee, mac[1]) == 10, "mac");
+_Static_assert(offsetof(struct ee, g) == 0x10, "g");
+int main(void) {
+	struct soc s = { 0 };
+	s.cfg.raw = 0x00420a01;
+	s.uart[1].ier.raw = 0x21;
+	return !(s.cfg.div == 10 && s.cfg.id == 0x42 && s.uart[1].ier.mode == 2);
+}
+]])
+   lu.assertTrue(ok, msg)
+end
+
+------------------------------------------------------------------------
+TestBackend = {}
+
+function TestBackend:test_buffer()
+   local be = buf(zeros(8))
+   be:write(2, 2, 0xbeef)
+   lu.assertEquals(be:read(2, 2), 0xbeef)
+   be:write(0, 8, -1)
+   lu.assertEquals(be:read(0, 8), -1)
+   lu.assertEquals(#be:tostring(), 8)
+   lu.assertErrorMsgContains('buffer: access 0x7+2 out of range (size 0x8)', function() be:read(7, 2) end)
+   lu.assertErrorMsgContains('out of range', function() be:write(8, 1, 0) end)
+   lu.assertErrorMsgContains('out of range', function() be:read(-1, 1) end)
+end
+
+function TestBackend:test_new_errors()
+   lu.assertErrorMsgContains('expected a backend', function() ms.new(u8 'x' {}, {}) end)
+   lu.assertErrorMsgContains('expected a backend', function() ms.new(u8 'x' {}) end)
+   lu.assertErrorMsgContains('bits need an enclosing register', function()
+      ms.new(bits 'b' { 0 }, buf('\0')) end)
+   lu.assertErrorMsgContains('not a memspec node', function() ms.new({}, buf('\0')) end)
+end
+
+function TestBackend:test_argument_errors()
+   lu.assertErrorMsgContains('base must be a non-negative integer', function() ms.new(u8 'x' {}, buf('\0'), -1) end)
+   lu.assertErrorMsgContains('base must be a non-negative integer', function() ms.new(u8 'x' {}, buf('\0'), '4') end)
+   lu.assertErrorMsgContains('buffer: expected a string', function() ms.buffer(5) end)
+   local o = obj(u8 'x' {}, '\0')
+   lu.assertErrorMsgContains('path must be a string', function() o:lookup(1) end)
+end
+
+function TestBackend:test_curried_spec()
+   lu.assertEquals(ms.new(u8 'x', buf('\7'))(), 7)
+end
+
+function TestBackend:test_mmap_wrapper()
+   local calls = {}
+   local fake = {
+      read_u8 = function(_, off) calls[#calls + 1] = 'r8@' .. off; return 1 end,
+      read_u16 = function(_, off) calls[#calls + 1] = 'r16@' .. off; return 2 end,
+      read_u32 = function(_, off) calls[#calls + 1] = 'r32@' .. off; return 3 end,
+      read_u64 = function(_, off) calls[#calls + 1] = 'r64@' .. off; return 4 end,
+      write_u32 = function(_, off, v) calls[#calls + 1] = 'w32@' .. off .. '=' .. v end,
+   }
+   local o = ms.new(region 'r' { u8 'a', u16 'b' { at = 2 }, u32 'c', u64 'd' }, ms.mmap(fake))
+   lu.assertEquals({ o.a, o.b, o.c, o.d }, { 1, 2, 3, 4 })
+   o.c = 9
+   lu.assertEquals(calls, { 'r8@0', 'r16@2', 'r32@4', 'r64@8', 'w32@4=9' })
+end
+
+local okdm, devmem = pcall(require, 'devmem')
+
+function TestBackend:test_devmem()
+   lu.skipIf(not okdm, 'devmem not found, set LUA_CPATH')
+   local file = os.tmpname()
+   local fh = io.open(file, 'wb'); fh:write(zeros(0x1000)); fh:close()
+   local m = devmem.new(file, 0, 0x408)
+   local soc = ms.new(soc_spec(), m)	-- userdata is wrapped
+   soc.uart[1].ier = { mode = 'dma', erbfi = 1 }
+   soc.cfg.div = 0x55
+   soc.temp = -2
+   soc.ver = 0x0102
+   lu.assertEquals(m:read_u32(0x104), 0x21)
+   lu.assertEquals(m:read_u16(0x404), 0x0201)
+   lu.assertEquals(soc.cfg(), 0x5500)
+   lu.assertEquals(soc.temp, -2)
+   lu.assertEquals(soc:tolua().uart[1].ier.mode, 'dma')
+   local wrapped = ms.new(u32 'x' {}, ms.devmem(file, 0x104, 4))
+   lu.assertEquals(wrapped(), 0x21)
+   os.remove(file)
+end
+
+os.exit(lu.LuaUnit.run())
