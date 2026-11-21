@@ -4,6 +4,8 @@
 --
 -- spec:    region / u8..u64 / s8..s64 / f32 / f64 / str / bytes / bits /
 --          switch / tlv, each taking one table: ms.u32{ name = "x", ... }
+--          layout is in bits internally: bits{ width = n } and str{ charbits
+--          = n } in a region pack bit by bit, registers start on a byte
 -- object:  ms.new(spec, backend [, base]) -> indexable, writable object
 -- backend: :read(off, width) / :write(off, width, val), values in the
 --          byte order of backend.endian (default: host)
@@ -38,9 +40,9 @@ local ATTRS = {
 		table.unpack(COMMON)),
    unit = set('at', 'count', 'stride', 'volatile', 'endian', 'enum',
 	      'decode', 'encode', 'reset', 'expect', 'w1c', table.unpack(COMMON)),
-   bytes = set('at', 'count', 'stride', 'decode', 'encode', 'expect',
+   bytes = set('at', 'count', 'stride', 'decode', 'encode', 'expect', 'charbits',
 	       table.unpack(COMMON)),
-   bits = set('enum', 'decode', 'encode', 'expect', 'w1c', table.unpack(COMMON)),
+   bits = set('width', 'enum', 'decode', 'encode', 'expect', 'w1c', table.unpack(COMMON)),
    switch = set('at', 'size', 'on', 'default', 'volatile', 'endian',
 		table.unpack(COMMON)),
    tlv = set('at', 'size', 'tag', 'len', 'stop', 'volatile', 'endian',
@@ -64,6 +66,8 @@ local VCHECK = {
    count = { is_off, 'a non-negative integer' },
    stride = { is_off, 'a non-negative integer' },
    size = { is_off, 'a non-negative integer' },
+   width = { function(v) return math.type(v) == 'integer' and v >= 1 and v <= 64 end, 'an integer 1..64' },
+   charbits = { function(v) return math.type(v) == 'integer' and v >= 1 and v <= 8 end, 'an integer 1..8' },
    reset = { function(v) return math.type(v) == 'integer' end, 'an integer' },
    access = { set('ro', 'rw', 'wo'), 'ro, rw or wo' },
    endian = { set('le', 'be', 'native'), 'le, be or native' },
@@ -92,6 +96,11 @@ local VCHECK_KIND = {
 }
 
 local function mask(n) return n >= 64 and -1 or (1 << n) - 1 end
+
+-- bit position as "0x<byte>" or "0x<byte>:<bit>"
+local function bpos(b)
+   return b % 8 == 0 and fmt('0x%x', b // 8) or fmt('0x%x:%d', b // 8, b % 8)
+end
 local function ifmt(w, e)
    return (e == 'be' and '>' or '<') .. (w == 8 and 'i8' or 'I' .. w)
 end
@@ -193,9 +202,14 @@ local function node(c)
    return c
 end
 
+-- n.bspan: extent in bits, n.span: in bytes (rounded up)
 local function finish_count(n)
+   local bs = n.bspan or n.size * 8
    if n.count and n._dyn then
       error(fmt("%s: array of a variable size", n.name), 3)
+   end
+   if n.count and bs ~= n.size * 8 then
+      error(fmt("%s: count needs a size of whole bytes, got %d bits", n.name, bs), 3)
    end
    if n.count then
       if math.type(n.count) ~= 'integer' or n.count < 1 then
@@ -209,6 +223,12 @@ local function finish_count(n)
       error(fmt("%s: stride without count", n.name), 3)
    end
    n.span = n.count and (n.count - 1) * n.stride + n.size or n.size
+   n.bspan = n.count and n.span * 8 or bs
+end
+
+-- whether a node is laid out in bits: not expressible as a C struct
+local function bitlaid(c, boff)
+   return c._bitlaid or c._run or (c.cb and c.cb ~= 8) or boff % 8 ~= 0 or c.bspan % 8 ~= 0
 end
 
 -- resolve path among the fields of region r defined so far, return the
@@ -266,11 +286,12 @@ function M.region(t)
    local name = nameof(t)
    local n = init('region', 'region', 'region', name, t)
    n.fields, n.byname = {}, {}
-   local pos = 0
+   local pos = 0	-- in bits
+   local prev		-- name of a precious or wo field ending within a byte
    for _, c in ipairs(t) do
       c = node(c)
-      if c._kind == 'bits' then
-	 error(fmt("%s.%s: bits must be inside a register", name, c.name), 2)
+      if c._kind == 'bits' and not c._run then
+	 error(fmt("%s.%s: bits outside a register need a width", name, c.name), 2)
       end
       if n.byname[c.name] then
 	 error(fmt("%s: duplicate field '%s'", name, c.name), 2)
@@ -282,14 +303,29 @@ function M.region(t)
 	 error(fmt("%s.%s: follows '%s' whose size is only known at runtime", name, c.name, n._dyn), 2)
       end
       if c._dyn then n._dyn = c.name end
-      local off = c.at or pos
+      local off = c.at and c.at * 8 or pos
       if off < pos then
-	 error(fmt("%s.%s: at=0x%x overlaps previous field (next free 0x%x)",
-		   name, c.name, off, pos), 2)
+	 error(fmt("%s.%s: at=0x%x overlaps previous field (next free %s)",
+		   name, c.name, c.at, bpos(pos)), 2)
       end
+      if c._align and off % 8 ~= 0 then
+	 error(fmt("%s.%s: starts at %s, registers must start on a byte boundary",
+		   name, c.name, bpos(off)), 2)
+      end
+      if c._align then n._align = true end
+      if bitlaid(c, off) then n._bitlaid = true end
+      -- a write of a shared byte reads it: not for precious or wo neighbours
+      local sens = c.precious or c._bprecious or c.access == 'wo' or c._sens
+      if off % 8 ~= 0 and (sens or prev) then
+	 error(fmt("%s.%s: precious or write-only field must start and end on a byte boundary",
+		   name, sens and c.name or prev), 2)
+      end
+      if sens then n._sens = true end
+      prev = sens and (off + c.bspan) % 8 ~= 0 and c.name or nil
       if c._hasexpect then n._hasexpect = true end
       if c._kind == 'switch' or c._hasswitch then n._hasswitch = true end
-      local e = { spec = c, off = off }
+      -- off: in bytes, exact only if boff is byte aligned (cstruct)
+      local e = { spec = c, boff = off, off = off // 8 }
       if c._kind == 'switch' then
 	 local ok, err = pcall(function() e.sel, e.cases = switch_bind(n, c) end)
 	 if not ok then error(fmt("%s.%s: %s", name, c.name, err), 2) end
@@ -299,15 +335,16 @@ function M.region(t)
       end
       n.fields[#n.fields + 1] = e
       n.byname[c.name] = e
-      pos = off + c.span
+      pos = off + c.bspan
    end
    if #n.fields == 0 and not n.size then
       error(fmt("%s: empty region without size", name), 2)
    end
-   if n.size and n.size < pos then
-      error(fmt("%s: size 0x%x < content 0x%x", name, n.size, pos), 2)
+   if n.size and n.size * 8 < pos then
+      error(fmt("%s: size 0x%x < content %s", name, n.size, bpos(pos)), 2)
    end
-   n.size = n.size or pos
+   n.bspan = n.size and n.size * 8 or pos
+   n.size = n.size or (pos + 7) // 8
    finish_count(n)
    return n
 end
@@ -324,6 +361,9 @@ local function unit(typ)
 	 c = node(c)
 	 if c._kind ~= 'bits' then
 	    error(fmt("%s: only bits allowed inside a register", name), 2)
+	 end
+	 if c._run then
+	    error(fmt("%s.%s: width is for bits outside a register, use {lo, hi}", name, c.name), 2)
 	 end
 	 if ti.float then error(fmt("%s: bits on a float", name), 2) end
 	 if c.hi >= ti.w * 8 then
@@ -357,6 +397,7 @@ local function unit(typ)
       if n._hasexpect and (n.precious or n._bprecious or n.access == 'wo') then
 	 error(fmt("%s: expect on a precious or write-only register", name), 2)
       end
+      n._align = true
       finish_count(n)
       return n
    end
@@ -369,13 +410,20 @@ local function bytes(typ)
       local name = nameof(t)
       local n = init('unit', 'bytes', typ, name, t, 1)
       local len = t[1]
+      if n.charbits and typ ~= 'str' then
+	 error(fmt("%s: charbits is only for str", name), 2)
+      end
       if len == nil then	-- length taken from the record, tlv only
 	 n._varlen, len = true, 0
 	 if n.count then error(fmt("%s: count needs a length", name), 2) end
+	 if n.charbits then error(fmt("%s: charbits needs a length", name), 2) end
       elseif math.type(len) ~= 'integer' or len < 1 then
 	 error(fmt("%s: expected {length}", name), 2)
       end
-      n.width, n.size = 1, len
+      -- len: characters of cb bits each
+      n.cb = n.charbits or 8
+      n.width, n.len, n.bspan = 1, len, len * n.cb
+      n.size = (n.bspan + 7) // 8
       if n.expect ~= nil then
 	 if n.precious or n.access == 'wo' then
 	    error(fmt("%s: expect on a precious or write-only field", name), 2)
@@ -390,10 +438,23 @@ end
 M.str = bytes('str')	-- NUL padded string
 M.bytes = bytes('bytes')	-- raw byte string
 
--- bits{ name = "x", lo [, hi] }, either order
+-- bits{ name = "x", lo [, hi] }, either order, inside a register, or
+-- bits{ name = "x", width = n } in a region, after the previous field
 function M.bits(t)
    local name = nameof(t)
    local n = init('bits', 'bits', 'bits', name, t, 2)
+   if n.width then
+      if t[1] ~= nil then error(fmt("%s: width and {lo, hi} exclude each other", name), 2) end
+      if n.precious or n.w1c then
+	 error(fmt("%s: precious and w1c are only for bits inside a register", name), 2)
+      end
+      if n.expect ~= nil then
+	 if n.access == 'wo' then error(fmt("%s: expect on a write-only field", name), 2) end
+	 n._hasexpect = true
+      end
+      n._run, n.nbits, n.bspan, n.size, n.span = true, n.width, n.width, (n.width + 7) // 8, (n.width + 7) // 8
+      return n
+   end
    local a, b = t[1], t[2] or t[1]
    if math.type(a) ~= 'integer' or math.type(b) ~= 'integer' or a < 0 or b < 0 then
       error(fmt("%s: expected {lo [, hi]}", name), 2)
@@ -427,11 +488,16 @@ function M.switch(t)
    local size, names = 0, {}
    local function add(k, v)
       v = node(v)
-      if v._kind == 'bits' then error(fmt("%s: bits must be inside a register", name), 3) end
+      if v._kind == 'bits' and not v._run then
+	 error(fmt("%s.%s: bits outside a register need a width", name, v.name), 3)
+      end
       if names[v.name] then error(fmt("%s: duplicate variant name '%s'", name, v.name), 3) end
       if v._varlen or v._dyn then error(fmt("%s.%s: variant without fixed size", name, v.name), 3) end
       names[v.name] = true
-      size = math.max(size, v.span)
+      size = math.max(size, v.bspan)
+      if v._align then n._align = true end
+      if bitlaid(v, 0) then n._bitlaid = true end
+      if v.precious or v._bprecious or v.access == 'wo' or v._sens then n._sens = true end
       return v
    end
    for k, v in pairs(cases) do n.cases[k] = add(k, v); n.order[#n.order + 1] = k end
@@ -442,10 +508,11 @@ function M.switch(t)
    end)
    if n.default then n.default = add('default', n.default) end
    if #n.order == 0 and not n.default then error(fmt("%s: no cases", name), 2) end
-   if n.size and n.size < size then
-      error(fmt("%s: size 0x%x < largest variant 0x%x", name, n.size, size), 2)
+   if n.size and n.size * 8 < size then
+      error(fmt("%s: size 0x%x < largest variant %s", name, n.size, bpos(size)), 2)
    end
-   n.size = n.size or size
+   n.bspan = n.size and n.size * 8 or size
+   n.size = n.size or (size + 7) // 8
    n.span = n.size
    return n
 end
@@ -481,6 +548,9 @@ function M.tlv(t)
 	 error(fmt("%s.%s: switch inside a tlv record is not supported", name, v.name), 2)
       end
       if v._hasexpect then error(fmt("%s.%s: expect inside a tlv", name, v.name), 2) end
+      if v.bspan ~= v.span * 8 then
+	 error(fmt("%s.%s: records must have a size of whole bytes", name, v.name), 2)
+      end
       if n.tags[v.name] then error(fmt("%s: duplicate record name '%s'", name, v.name), 2) end
       n.cases[k], n.tags[v.name] = v, k
       n.order[#n.order + 1] = k
@@ -494,6 +564,7 @@ function M.tlv(t)
    else
       n._dyn, n.span = name, 0
    end
+   n.bspan, n._align = n.span * 8, true
    return n
 end
 
@@ -528,10 +599,16 @@ local function encode(spec, v, path, rawmode)
       end
    end
    if spec.type == 'str' or spec.type == 'bytes' then
-      if type(v) ~= 'string' or #v > spec.size then
-	 error(fmt("%s: expected string of at most %d bytes", path, spec.size), 0)
+      if type(v) ~= 'string' or #v > spec.len then
+	 error(fmt("%s: expected string of at most %d %s", path, spec.len,
+		   spec.cb == 8 and 'bytes' or 'characters'), 0)
       end
-      return v .. string.rep('\0', spec.size - #v)
+      for i = 1, spec.cb < 8 and #v or 0 do
+	 if v:byte(i) >> spec.cb ~= 0 then
+	    error(fmt("%s: character %q does not fit %d bits", path, v:sub(i, i), spec.cb), 0)
+	 end
+      end
+      return v .. string.rep('\0', spec.len - #v)
    end
    if spec.float and not rawmode then
       if type(v) ~= 'number' then error(fmt("%s: expected number", path), 0) end
@@ -595,7 +672,7 @@ local function read_unit(ctx, spec, off, env, path)
    if env.access == 'wo' then error(path .. ": write-only", 0) end
    if spec.type == 'str' or spec.type == 'bytes' then
       local b = {}
-      for i = 0, spec.size - 1 do
+      for i = 0, spec.len - 1 do
 	 b[i + 1] = string.char(ctx.be:read(off + i, 1) & 0xff)
       end
       return table.concat(b)
@@ -631,41 +708,130 @@ local function write_unit(ctx, spec, off, env, path, raw)
 end
 
 --
+-- bit layout: fields outside registers, read and written byte by byte;
+-- bit 0 is the lsb of the first byte (endian le)
+--
+
+-- nbits (<= 64) at bit pos of byte list t
+local function getbits(t, pos, nbits)
+   local v, got = 0, 0
+   while got < nbits do
+      local p = pos + got
+      local n = math.min(8 - p % 8, nbits - got)
+      v = v | (((t[p // 8 + 1] >> (p % 8)) & mask(n)) << got)
+      got = got + n
+   end
+   return v
+end
+
+local function setbits(t, pos, nbits, v)
+   local got = 0
+   while got < nbits do
+      local p = pos + got
+      local n = math.min(8 - p % 8, nbits - got)
+      local i, m = p // 8 + 1, mask(n) << (p % 8)
+      t[i] = (t[i] & ~m) | (((v >> got) << (p % 8)) & m)
+      got = got + n
+   end
+end
+
+-- a leaf not read as one register: bits outside a register, packed or
+-- unaligned strings
+local function bitwise(spec, bit)
+   return spec._kind == 'bits' or bit ~= 0 or (spec.cb or 8) ~= 8
+end
+
+local function leaf_bits(spec)
+   return spec._kind == 'bits' and spec.nbits or spec.len * spec.cb
+end
+
+-- skipped: endian be (bit 0 = msb), add when a format needs it
+local function check_le(ctx, env, path)
+   if (env.endian == 'native' and ctx.endian or env.endian) ~= 'le' then
+      error(path .. ": bits outside a register with endian be: not implemented", 0)
+   end
+end
+
+local function read_leaf(ctx, spec, off, bit, env, path)
+   if not bitwise(spec, bit) then return read_unit(ctx, spec, off, env, path) end
+   if env.access == 'wo' then error(path .. ": write-only", 0) end
+   check_le(ctx, env, path)
+   local t = {}
+   for i = 1, (bit + leaf_bits(spec) + 7) // 8 do t[i] = ctx.be:read(off + i - 1, 1) & 0xff end
+   if spec._kind == 'bits' then return getbits(t, bit, spec.nbits) end
+   local c = {}
+   for i = 0, spec.len - 1 do c[i + 1] = string.char(getbits(t, bit + i * spec.cb, spec.cb)) end
+   return table.concat(c)
+end
+
+-- bytes shared with other fields are read back first (read-modify-write)
+local function write_leaf(ctx, spec, off, bit, env, path, raw)
+   if not bitwise(spec, bit) then return write_unit(ctx, spec, off, env, path, raw) end
+   if env.access == 'ro' then error(path .. ": read-only", 0) end
+   check_le(ctx, env, path)
+   local nb = leaf_bits(spec)
+   local n = (bit + nb + 7) // 8
+   local t = {}
+   for i = 1, n do t[i] = 0 end
+   local head, tail = bit ~= 0, (bit + nb) % 8 ~= 0
+   if (head or tail) and (env.precious or env.access == 'wo') then
+      error(path .. ": read-modify-write of a precious or write-only field", 0)
+   end
+   if head then t[1] = ctx.be:read(off, 1) & 0xff end
+   if tail and (n > 1 or not head) then t[n] = ctx.be:read(off + n - 1, 1) & 0xff end
+   if spec._kind == 'bits' then
+      setbits(t, bit, nb, raw)
+   else
+      for i = 0, spec.len - 1 do setbits(t, bit + i * spec.cb, spec.cb, raw:byte(i + 1)) end
+   end
+   for i = 1, n do ctx.be:write(off + i - 1, 1, t[i]) end
+   sync(ctx)
+   uncache(ctx, off, n)
+end
+
+--
 -- objects
 --
 
 local OBJ = {}
 
-local function newobj(ctx, spec, off, env, path, arr)
+-- off in bytes, bit 0..7 within the byte at off
+local function newobj(ctx, spec, off, env, path, arr, bit)
    local o = setmetatable({}, OBJ)
    priv[o] = { ctx = ctx, spec = spec, off = off, env = env, path = path,
-	       arr = arr }
+	       arr = arr, bit = bit or 0 }
    return o
 end
 
 local function is_scalar(spec)
-   return spec._kind == 'unit' and not (spec.bits and #spec.bits > 0)
+   return spec._kind == 'bits' or spec._kind == 'unit' and not (spec.bits and #spec.bits > 0)
 end
 
-local function elem_get(ctx, spec, off, env, path)
+local function elem_get(ctx, spec, off, env, path, bit)
    if is_scalar(spec) then
-      return decode(spec, read_unit(ctx, spec, off, env, path))
+      return decode(spec, read_leaf(ctx, spec, off, bit or 0, env, path))
    end
-   return newobj(ctx, spec, off, env, path, false)
+   return newobj(ctx, spec, off, env, path, false, bit)
 end
 
-local function elem_set(ctx, spec, off, env, path, v)
+local function elem_set(ctx, spec, off, env, path, v, bit)
    if is_scalar(spec) then
-      write_unit(ctx, spec, off, env, path, encode(spec, v, path))
+      write_leaf(ctx, spec, off, bit or 0, env, path, encode(spec, v, path))
    else
-      methods.fromlua(newobj(ctx, spec, off, env, path, false), v)
+      methods.fromlua(newobj(ctx, spec, off, env, path, false, bit), v)
    end
+end
+
+-- byte and bit of field entry e of a region at off, bit
+local function fpos(off, bit, e)
+   local b = off * 8 + bit + e.boff
+   return b // 8, b % 8
 end
 
 -- variant of switch entry e in region rspec at roff, or nil, key
-local function select_variant(ctx, rspec, roff, renv, rpath, e)
+local function select_variant(ctx, rspec, roff, renv, rpath, e, rbit)
    local sw = e.spec
-   local po = newobj(ctx, rspec, roff, renv, rpath, false)
+   local po = newobj(ctx, rspec, roff, renv, rpath, false, rbit)
    local key
    if type(sw.on) == 'function' then key = sw.on(po) else key = methods.lookup(po, sw.on) end
    local v = e.cases[key]
@@ -731,10 +897,11 @@ local function rec_spec(s, rec)
    local rs = s.cases[rec.tag]
    if not rs then
       return { _kind = 'unit', type = 'bytes', name = fmt('tag_0x%x', rec.tag), width = 1,
-	       size = rec.len, span = rec.len }, 'raw'
+	       size = rec.len, len = rec.len, cb = 8, span = rec.len, bspan = rec.len * 8 }, 'raw'
    end
    if rs._varlen then
-      return setmetatable({ size = rec.len, span = rec.len }, { __index = rs }), 'var'
+      return setmetatable({ size = rec.len, len = rec.len, span = rec.len, bspan = rec.len * 8 },
+			  { __index = rs }), 'var'
    end
    if rec.len ~= rs.span then
       return nil, fmt("record length %d, expected %d", rec.len, rs.span)
@@ -799,7 +966,7 @@ local function resolve(p, k)
       if not i or i < 0 or i >= s.count then
 	 error(fmt("%s: index %s out of range [0, %d)", p.path, tostring(k), s.count), 3)
       end
-      return 'elem', s, p.off + i * s.stride, p.env, fmt('%s[%d]', p.path, i)
+      return 'elem', s, p.off + i * s.stride, p.env, fmt('%s[%d]', p.path, i), p.bit
    end
    local e = s.byname and s.byname[k]
    if not e then error(fmt("%s: no field '%s'", p.path, tostring(k)), 3) end
@@ -807,11 +974,12 @@ local function resolve(p, k)
    if s._kind == 'region' then
       local c, env = e.spec, merge(p.env, e.spec)
       if c._kind == 'switch' then
-	 local v, key = select_variant(p.ctx, s, p.off, p.env, p.path, e)
+	 local v, key = select_variant(p.ctx, s, p.off, p.env, p.path, e, p.bit)
 	 if not v then error(fmt("%s: %s", path, no_variant(c, key)), 3) end
 	 c, env = v, merge(env, v)
       end
-      return 'child', c, p.off + e.off, env, path
+      local off, bit = fpos(p.off, p.bit, e)
+      return 'child', c, off, env, path, bit
    end
    return 'bit', e, p.off, merge(p.env, e), path
 end
@@ -845,32 +1013,32 @@ function OBJ.__index(o, k)
    if m then return m end
    local p = priv[o]
    if p.spec._kind == 'tlv' then return tlv_get(p, k) end
-   local kind, s, off, env, path = resolve(p, k)
+   local kind, s, off, env, path, bit = resolve(p, k)
    if kind == 'bit' then
       if env.access == 'wo' then error(path .. ": write-only", 2) end
       local u = read_unit(p.ctx, p.spec, p.off, p.env, p.path)
       return decode(s, (u >> s.lo) & mask(s.nbits))
    elseif kind == 'child' and s.count then
-      return newobj(p.ctx, s, off, env, path, true)
+      return newobj(p.ctx, s, off, env, path, true, bit)
    elseif kind == 'child' and s._kind == 'tlv' then
       return tlv_obj(p.ctx, s, off, env, path, tlv_limit(p.ctx, s, p.spec, p.off, p.env, p.path))
    end
-   return elem_get(p.ctx, s, off, env, path)
+   return elem_get(p.ctx, s, off, env, path, bit)
 end
 
 function OBJ.__newindex(o, k, v)
    local p = priv[o]
    if p.spec._kind == 'tlv' then return tlv_set(p, k, v) end
-   local kind, s, off, env, path = resolve(p, k)
+   local kind, s, off, env, path, bit = resolve(p, k)
    if kind == 'bit' then
       rmw(p, { { s, encode(s, v, path), env } })
    elseif kind == 'child' and s._kind == 'tlv' then
       local lim = tlv_limit(p.ctx, s, p.spec, p.off, p.env, p.path)
       methods.fromlua(tlv_obj(p.ctx, s, off, env, path, lim), v)
    elseif kind == 'child' and s.count then
-      methods.fromlua(newobj(p.ctx, s, off, env, path, true), v)
+      methods.fromlua(newobj(p.ctx, s, off, env, path, true, bit), v)
    else
-      elem_set(p.ctx, s, off, env, path, v)
+      elem_set(p.ctx, s, off, env, path, v, bit)
    end
 end
 
@@ -891,7 +1059,7 @@ end
 
 function OBJ.__tostring(o)
    local p = priv[o]
-   return fmt("memspec %s %s @0x%x", p.spec.type, p.path, p.off)
+   return fmt("memspec %s %s @%s", p.spec.type, p.path, bpos(p.off * 8 + p.bit))
 end
 
 --
@@ -933,7 +1101,8 @@ local function collect_tlv(ctx, s, off, env, opts, name, root, limit)
 end
 
 -- returns { name, spec, raw, val, kids, arr, skipped } or nil if filtered
-function collect(ctx, spec, off, env, opts, name, root, elem, limit)
+function collect(ctx, spec, off, env, opts, name, root, elem, limit, bit)
+   bit = bit or 0
    if spec._kind == 'tlv' then
       return collect_tlv(ctx, spec, off, env, opts, name, root, limit)
    end
@@ -941,7 +1110,7 @@ function collect(ctx, spec, off, env, opts, name, root, elem, limit)
       local n = { name = name, spec = spec, arr = true, kids = {} }
       for i = 0, spec.count - 1 do
 	 local c = collect(ctx, spec, off + i * spec.stride, env, opts,
-			   fmt('[%d]', i), root, true)
+			   fmt('[%d]', i), root, true, nil, bit)
 	 if c then c.idx = i; n.kids[#n.kids + 1] = c end
       end
       return #n.kids > 0 and n or nil
@@ -952,19 +1121,20 @@ function collect(ctx, spec, off, env, opts, name, root, elem, limit)
       n.kids = {}
       for _, e in ipairs(spec.fields) do
 	 local cs, cenv = e.spec, merge(env, e.spec)
+	 local coff, cbit = fpos(off, bit, e)
 	 local c
 	 if cs._kind == 'switch' then
-	    local v, key = select_variant(ctx, spec, off, env, name, e)
+	    local v, key = select_variant(ctx, spec, off, env, name, e, bit)
 	    if v then
-	       c = collect(ctx, v, off + e.off, merge(cenv, v), opts, cs.name, false, false)
+	       c = collect(ctx, v, coff, merge(cenv, v), opts, cs.name, false, false, nil, cbit)
 	    elseif not (cenv.reserved and not opts.reserved) then
 	       c = { name = cs.name, spec = cs, skipped = no_variant(cs, key) }
 	    end
 	 elseif cs._kind == 'tlv' then
 	    local lim = tlv_limit(ctx, cs, spec, off, env, name)
-	    c = collect(ctx, cs, off + e.off, cenv, opts, cs.name, false, false, lim)
+	    c = collect(ctx, cs, coff, cenv, opts, cs.name, false, false, lim)
 	 else
-	    c = collect(ctx, cs, off + e.off, cenv, opts, cs.name, false, false)
+	    c = collect(ctx, cs, coff, cenv, opts, cs.name, false, false, nil, cbit)
 	 end
 	 if c then n.kids[#n.kids + 1] = c end
       end
@@ -989,7 +1159,7 @@ function collect(ctx, spec, off, env, opts, name, root, elem, limit)
       n.skipped = 'precious, not read'
       return n
    end
-   n.raw = read_unit(ctx, spec, off, env, name)
+   n.raw = read_leaf(ctx, spec, off, bit, env, name)
    n.val = decode(spec, n.raw, opts.raw)
    n.bad = not expect_ok(spec, decode(spec, n.raw), n.raw)
    if bits then
@@ -1074,7 +1244,7 @@ local function collect_obj(o, opts, no_w1c)
    local name = p.path:match('[^.]*$')
    local o2 = { no_w1c = no_w1c }
    for k, v in pairs(opts or {}) do o2[k] = v end
-   return collect(p.ctx, p.spec, p.off, p.env, o2, name, true, not p.arr, p.limit)
+   return collect(p.ctx, p.spec, p.off, p.env, o2, name, true, not p.arr, p.limit, p.bit)
 end
 
 --
@@ -1142,7 +1312,7 @@ function methods.fromlua(o, v)
    end
    if s._kind == 'unit' and type(v) ~= 'table' then
       if is_scalar(s) then
-	 write_unit(p.ctx, s, p.off, p.env, p.path, encode(s, v, p.path))
+	 write_leaf(p.ctx, s, p.off, p.bit, p.env, p.path, encode(s, v, p.path))
       else
 	 o(v)
       end
@@ -1178,7 +1348,7 @@ function methods.fields(o)
       return function()
 	 i = i + 1
 	 if i < s.count then
-	    return i, { type = s.type, off = p.off + i * s.stride,
+	    return i, { type = s.type, off = p.off + i * s.stride, bit = p.bit ~= 0 and p.bit or nil,
 			access = p.env.access, precious = p.env.precious }
 	 end
       end
@@ -1201,8 +1371,10 @@ function methods.fields(o)
       if not e then return end
       local c = e.spec or e
       local env = merge(p.env, c)
-      return c.name, { type = c.type, off = p.off + (e.off or 0), lo = c.lo,
-		       hi = c.hi, count = c.count, access = env.access,
+      local off, bit = p.off, p.bit
+      if e.boff then off, bit = fpos(p.off, p.bit, e) end
+      return c.name, { type = c.type, off = off, bit = bit ~= 0 and bit or nil, lo = c.lo,
+		       hi = c.hi, width = c._run and c.nbits or nil, count = c.count, access = env.access,
 		       precious = env.precious, reserved = env.reserved,
 		       doc = c.doc }
    end
@@ -1229,10 +1401,11 @@ end
 function methods.refresh(o) priv[o].ctx.cache = {} end
 
 -- read all expect anchors below spec, append mismatches to out
-local function anchors(ctx, spec, off, env, path, out, elem)
+local function anchors(ctx, spec, off, env, path, out, elem, bit)
+   bit = bit or 0
    if spec.count and not elem then
       for i = 0, spec.count - 1 do
-	 anchors(ctx, spec, off + i * spec.stride, env, fmt('%s[%d]', path, i), out, true)
+	 anchors(ctx, spec, off + i * spec.stride, env, fmt('%s[%d]', path, i), out, true, bit)
       end
       return
    end
@@ -1240,15 +1413,16 @@ local function anchors(ctx, spec, off, env, path, out, elem)
       for _, e in ipairs(spec.fields) do
 	 local c = e.spec
 	 local cpath = path .. '.' .. c.name
+	 local coff, cbit = fpos(off, bit, e)
 	 if c._kind == 'switch' then
-	    local v, key = select_variant(ctx, spec, off, env, path, e)
+	    local v, key = select_variant(ctx, spec, off, env, path, e, bit)
 	    if not v then
 	       out[#out + 1] = cpath .. ': ' .. no_variant(c, key)
 	    elseif v._hasexpect then
-	       anchors(ctx, v, off + e.off, merge(merge(env, c), v), cpath, out)
+	       anchors(ctx, v, coff, merge(merge(env, c), v), cpath, out, false, cbit)
 	    end
 	 elseif c._hasexpect then
-	    anchors(ctx, c, off + e.off, merge(env, c), cpath, out)
+	    anchors(ctx, c, coff, merge(env, c), cpath, out, false, cbit)
 	 end
       end
       return
@@ -1258,7 +1432,7 @@ local function anchors(ctx, spec, off, env, path, out, elem)
       out[#out + 1] = path .. ": expect on a precious or write-only register"
       return
    end
-   local raw = read_unit(ctx, spec, off, env, path)
+   local raw = read_leaf(ctx, spec, off, bit, env, path)
    local function cmp(s, r, p)
       local v = decode(s, r)
       if not expect_ok(s, v, r) then
@@ -1278,7 +1452,7 @@ function methods.verify(o)
    local p = priv[o]
    local out = {}
    if p.spec._hasexpect then
-      anchors(p.ctx, p.spec, p.off, p.env, p.path, out, not p.arr)
+      anchors(p.ctx, p.spec, p.off, p.env, p.path, out, not p.arr, p.bit)
    end
    return #out == 0, out
 end
@@ -1290,9 +1464,10 @@ function methods.cstruct(o) return M.cstruct(o) end
 -- structure output
 --
 
+-- spec and bit position
 local function spec_of(x)
    local p = priv[x]
-   if p then return p.spec, p.off end
+   if p then return p.spec, p.off * 8 + p.bit end
    return x, 0
 end
 
@@ -1306,6 +1481,7 @@ local function attrs(s)
    if s.endian and s.endian ~= 'native' then a[#a + 1] = s.endian end
    if s.enum then a[#a + 1] = 'enum' end
    if s.decode then a[#a + 1] = 'decode' end
+   if s.cb and s.cb ~= 8 then a[#a + 1] = 'charbits=' .. s.cb end
    if s.count and s.stride ~= s.size then a[#a + 1] = fmt('stride=0x%x', s.stride) end
    if s.expect ~= nil then a[#a + 1] = 'expect=' .. show(s.expect) end
    if s._kind == 'switch' then
@@ -1326,23 +1502,28 @@ local function attrs(s)
    return table.concat(a, ' ')
 end
 
-local function pplines(s, off, depth, out, label)
+-- bp: bit position, shown as 0x<byte> or 0x<byte>:<bit>
+local function pplines(s, bp, depth, out, label)
    local name = ('  '):rep(depth) .. (label or '') .. s.name
       .. (s.count and fmt('[%d]', s.count) or '')
    local line
-   if s._kind == 'bits' then
+   if s._kind == 'bits' and not s._run then
       local r = s.lo == s.hi and fmt('[%d]', s.lo) or fmt('[%d:%d]', s.hi, s.lo)
       line = fmt('%-32s %8s %-8s %s', name, '', r, attrs(s))
    else
       local ty = s._kind == 'tlv' and type(s.size) ~= 'number' and '{?}'
+	 or s._run and fmt('bits:%d', s.nbits)
+	 or (s._kind == 'region' or s._kind == 'switch') and s.bspan % 8 ~= 0 and fmt('{%d bits}', s.bspan)
 	 or (s._kind == 'region' or s._kind == 'switch' or s._kind == 'tlv') and fmt('{0x%x}', s.size)
-	 or (s.width == 1 and s.size > 1) and fmt('%s[%d]', s.type, s.size)
+	 or (s.len and s.len > 1) and fmt('%s[%d]', s.type, s.len)
 	 or s.type
-      line = fmt('%-32s %8s %-8s %s', name, off and fmt('0x%06x', off) or '-', ty, attrs(s))
+      local pos = not bp and '-' or bp % 8 == 0 and fmt('0x%06x', bp // 8)
+	 or fmt('0x%04x:%d', bp // 8, bp % 8)
+      line = fmt('%-32s %8s %-8s %s', name, pos, ty, attrs(s))
    end
    out[#out + 1] = line:gsub('%s+$', '')
    for _, e in ipairs(s.fields or s.bits or {}) do
-      pplines(e.spec or e, off and off + (e.off or 0), depth + 1, out)
+      pplines(e.spec or e, bp and bp + (e.boff or 0), depth + 1, out)
    end
    if s._kind == 'tlv' then	-- record offsets are only known at runtime
       for _, k in ipairs(s.order) do
@@ -1351,9 +1532,9 @@ local function pplines(s, off, depth, out, label)
    end
    if s._kind == 'switch' then
       for _, k in ipairs(s.order) do
-	 pplines(s.cases[k], off, depth + 1, out, 'case ' .. show(k) .. ': ')
+	 pplines(s.cases[k], bp, depth + 1, out, 'case ' .. show(k) .. ': ')
       end
-      if s.default then pplines(s.default, off, depth + 1, out, 'default: ') end
+      if s.default then pplines(s.default, bp, depth + 1, out, 'default: ') end
    end
 end
 
@@ -1485,6 +1666,9 @@ end
 
 function M.cstruct(x)
    local s = spec_of(x)
+   if s._bitlaid or s._run or (s.cb and s.cb ~= 8) then
+      error(fmt("cstruct: bits outside a register or charbits in %s: not implemented", s.name), 2)
+   end
    local out = {}
    if s._kind == 'region' then
       out[1] = fmt('struct %s {', s.name)
@@ -1716,7 +1900,7 @@ end
 -- opts: verify=false skips the expect anchor check
 function M.new(spec, be, base, opts)
    spec = node(spec)
-   if spec._kind == 'bits' then error("bits need an enclosing register", 2) end
+   if spec._kind == 'bits' then error("bits need an enclosing region or register", 2) end
    if spec._kind == 'switch' then error("switch needs an enclosing region", 2) end
    if spec._varlen then error(fmt("%s: needs a length outside of a tlv", spec.name), 2) end
    if spec._dyn and spec._kind == 'tlv' then

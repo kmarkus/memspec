@@ -9,8 +9,8 @@
 `memspec` is a declarative Lua DSL (5.3+) to describe memory regions, such as
 CPU registers or EEPROM contents, and to read and write them:
 
-- **hierarchical** specs of regions, registers and bitfields, with templates as
-  plain Lua functions
+- **hierarchical** specs of regions, registers and bitfields, also packed bit
+  by bit across bytes, with templates as plain Lua functions
 - **objects** that can be indexed, written, iterated and dumped
 - **safe** access: `precious` registers (e.g. clear on read) are never read
   implicitly, `expect` anchors catch a wrong base address
@@ -25,6 +25,7 @@ CPU registers or EEPROM contents, and to read and write them:
     - [`region`](#region)
     - [Registers](#registers)
     - [`bits`](#bits)
+    - [Bits outside a register](#bits-outside-a-register)
     - [`str` and `bytes`](#str-and-bytes)
     - [Arrays](#arrays)
     - [`switch`](#switch)
@@ -254,6 +255,71 @@ u32 {
 Bits are numbered from the least significant bit. Bitfields must not overlap,
 bits not covered by any field are preserved on writes.
 
+### Bits outside a register
+
+Some data formats pack fields bit by bit across byte boundaries. A `bits` with
+a `width` instead of `lo, hi` is a field of its own in a region and starts
+right after the previous field:
+
+```lua
+local spec = region {
+   name = "id",
+   endian = "le",
+   bits { name = "manufacturer", width = 14 },
+   bits { name = "model", width = 15 },
+   bits { name = "version", width = 11 },
+   bits { name = "serial", width = 24 },
+}
+```
+
+```
+byte  0       1       2       3       4       5       6       7
+      [manufacturer][model        ][version  ][serial                ]
+bit   0             14             29         40                     63
+```
+
+```lua
+> o = ms.new(spec, ms.buffer("\x34\x12\x9e\x75\x24\xef\xcd\xab"))
+> o.model
+22136               -- 0x5678
+> o.model = 0x1111  -- read-modify-write of bytes 1 to 3
+> o:dump()
+id
+  manufacturer                   = 0x1234
+  model                          = 0x1111
+  version                        = 0x123
+  serial                         = 0xabcdef
+```
+
+- `width`: 1 to 64 bits, read as an unsigned integer
+- `enum`, `decode`, `encode`, `expect`, `access`, `reserved` and `doc` work as
+  for other fields
+- regions, `switch`, `str` and `bytes` can follow at any bit, their content
+  continues the bit layout; e.g. a `switch` on a 1 bit field selects bit fields
+- a gap is a field too: `bits { name = "pad", width = 3, reserved = true }`
+- `pp` shows bit positions as `0x0001:6` (byte 1, bit 6), `pairs(o)` gives
+  `off`, `bit` and `width`
+
+> **Note**: Registers (`u8` ... `f64`) and `tlv` must start on a byte boundary.
+> After bit fields that end within a byte, add a padding field. This also
+> applies to a region or `switch` that contains a register.
+
+> **Note**: `at`, `size` and `stride` are always in bytes, also among bit
+> fields. `count` needs a node of whole bytes.
+
+> **Note**: The bit order follows [`endian`](#endian). With `le`, the first
+> field starts at bit 0, the least significant bit, of the first byte and
+> continues into the following bytes, like the bits of one little-endian
+> integer. `native` is the byte order of the backend. `be` is not implemented
+> yet: access fails with "not implemented".
+
+> **Note**: Bit fields are read and written byte by byte. A write reads the
+> bytes it shares with other fields first. So a `precious` or `wo` field, or a
+> region containing one, must start and end on a byte boundary, and a write
+> within an inherited `precious` or `wo` is an error. Use bit fields for data,
+> not for registers with side effects: they cannot be `precious` or `w1c`
+> themselves, and `volatile = false` does not cache them.
+
 ### `str` and `bytes`
 
 Byte strings of fixed length, read and written byte by byte:
@@ -264,6 +330,16 @@ ms.bytes { name = "mac", 6 },    -- raw: "\0\17\34\51\68\85"
 ```
 
 Writes pad with NUL, longer strings are an error.
+
+`charbits` packs characters of fewer than 8 bits, e.g. 7 bit ASCII:
+
+```lua
+ms.str { name = "text", 35, charbits = 7 },  -- 35 characters in 245 bits
+```
+
+> **Note**: With `charbits`, the length counts characters, not bytes. A
+> character 0 ends the string like NUL, characters that do not fit are an error
+> on write. `charbits` is only for `str`, `bytes` are always 8 bit.
 
 ### Arrays
 
@@ -416,6 +492,8 @@ local spec = region {
 | `at`               | all but `bits`            | no        |          | offset in the parent      |
 | `count`, `stride`  | `region`, register, `str` | no        |          | array                     |
 | `size`             | `region`, `switch`, `tlv` | no        |          | size                      |
+| `width`            | `bits` outside a register | no        |          | size in bits              |
+| `charbits`         | `str`                     | no        | `8`      | bits per character        |
 | `doc`              | all                       | no        |          | shown by `pp`             |
 
 Unknown attributes, wrongly typed values and extra positional values are
@@ -491,6 +569,8 @@ u32 {
 }
 ```
 
+Bits outside a register and strings are always read from the backend.
+
 ### `endian`
 
 Each backend has a byte order: devmem uses the host order, a buffer its own
@@ -507,7 +587,8 @@ region {
 }
 ```
 
-Strings are never swapped.
+Strings are never swapped. For [bits outside a
+register](#bits-outside-a-register), `endian` is the bit order.
 
 ### `expect`
 
@@ -678,6 +759,9 @@ width, value)` and optionally `endian` (default: host), `readonly` and `gen`
 | `ms.dumps(o [, opts])`               | return what `o:dump()` prints              |
 | `ms.cstruct(x)`                      | C struct of a spec or object               |
 | `ms.host_endian`                     | `"le"` or `"be"`                           |
+
+`cstruct` is not implemented for bits outside a register and `charbits`, it
+fails with "not implemented".
 
 `cstruct` bitfield order is that of GCC on a little-endian host. Specs with
 misaligned fields get `__attribute__((packed))` structs to keep the offsets.

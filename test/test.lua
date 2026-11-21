@@ -207,7 +207,7 @@ function TestSpec:test_errors()
       { 'overlaps previous', function() return region { name = 'r', u32 { name = 'a' }, u32 { name = 'b', at = 2 } } end },
       { "duplicate field 'a'", function() return region { name = 'r', u32 { name = 'a' }, u8 { name = 'a' } } end },
       { "duplicate field 'a'", function() return u32 { name = 'r', bits { name = 'a', 0 }, bits { name = 'a', 1 } } end },
-      { 'bits must be inside a register', function() return region { name = 'r', bits { name = 'a', 0 } } end },
+      { 'bits outside a register need a width', function() return region { name = 'r', bits { name = 'a', 0 } } end },
       { 'only bits allowed', function() return u32 { name = 'r', u8 { name = 'a' } } end },
       { 'not a memspec node', function() return region { name = 'r', {} } end },
    }
@@ -1162,7 +1162,7 @@ function TestSwitch:test_spec_errors()
       { "unknown attribute 'onn'", function() return ms.switch { name = 's', onn = 'x', [1] = u8 { name = 'a' } } end },
       { 'on must be a path or a function', function() return ms.switch { name = 's', on = 1, [1] = u8 { name = 'a' } } end },
       { "duplicate variant name 'a'", function() return ms.switch { name = 's', on = 'x', [1] = u8 { name = 'a' }, [2] = u16 { name = 'a' } } end },
-      { 'bits must be inside a register', function() return ms.switch { name = 's', on = 'x', [1] = bits { name = 'b', 0 } } end },
+      { 'bits outside a register need a width', function() return ms.switch { name = 's', on = 'x', [1] = bits { name = 'b', 0 } } end },
       { 'size 0x1 < largest variant 0x2', function() return ms.switch { name = 's', on = 'x', size = 1, [1] = u16 { name = 'a' } } end },
       { "r.s: selector 'x': no field 'x'", function() return region { name = 'r', ms.switch { name = 's', on = 'x', [1] = u8 { name = 'a' } } } end },
       { "selector 'k': no field 'k'", function()	-- must precede the switch
@@ -2096,7 +2096,7 @@ function TestBackend:test_new_errors()
    lu.assertErrorMsgContains('expected a backend', function() ms.new(u8 { name = 'x' }, {}) end)
    lu.assertErrorMsgContains('expected a backend', function() ms.new(u8 { name = 'x' }) end)
    lu.assertErrorMsgContains('expected a backend', function() ms.new(u8 { name = 'x' }, io.stdout) end)
-   lu.assertErrorMsgContains('bits need an enclosing register', function()
+   lu.assertErrorMsgContains('bits need an enclosing region or register', function()
       ms.new(bits { name = 'b', 0 }, buf('\0')) end)
    lu.assertErrorMsgContains('not a memspec node', function() ms.new({}, buf('\0')) end)
 end
@@ -2150,6 +2150,302 @@ function TestBackend:test_devmem()
    local wrapped = ms.new(u32 { name = 'x' }, ms.devmem(file, 0x104, 4))
    lu.assertEquals(wrapped(), 0x21)
    os.remove(file)
+end
+
+--
+-- bits outside a register: packed bit by bit, endian le
+--
+
+TestBitLayout = {}
+
+-- id header: 64 bits of fields, then a 2 and an 8 bit field
+local function hdr_spec(...)
+   return region {
+      name = 'id',
+      endian = 'le',
+      bits { name = 'manufacturer', width = 14 },
+      bits { name = 'model', width = 15 },
+      bits { name = 'ver_letter', width = 5 },
+      bits { name = 'ver_number', width = 6 },
+      bits { name = 'serial', width = 24 },
+      bits { name = 'sel', width = 2 },
+      bits { name = 'tid', width = 8 },
+      ...
+   }
+end
+
+local HDR = { manufacturer = 0x1234, model = 0x5678, ver_letter = 7, ver_number = 33,
+	      serial = 0xabcdef, sel = 3, tid = 0x5a }
+
+local function hdr_bytes()
+   local h = HDR
+   local v = h.manufacturer | h.model << 14 | h.ver_letter << 29 | h.ver_number << 34
+      | h.serial << 40
+   return string.pack('<i8<I2', v, h.sel | h.tid << 2)
+end
+
+-- reference: bit i is bit i % 8 of byte i // 8
+local function refbits(s, pos, n)
+   local v = 0
+   for i = 0, n - 1 do
+      local b = pos + i
+      v = v | (((s:byte(b // 8 + 1) >> (b % 8)) & 1) << i)
+   end
+   return v
+end
+
+function TestBitLayout:test_read()
+   local o = obj(hdr_spec(), hdr_bytes())
+   for k, v in pairs(HDR) do lu.assertEquals(o[k], v, k) end
+   lu.assertEquals(o:tolua(), HDR)
+   lu.assertEquals(hdr_spec().size, 10)
+end
+
+function TestBitLayout:test_write_keeps_neighbours()
+   local be = logged(hdr_bytes())
+   local o = ms.new(hdr_spec(), be)
+   o.model = 0x1111			-- bits 14..28: bytes 1..3
+   lu.assertEquals(be.log, { 'r@1', 'r@3', 'w@1=' .. ('%x'):format(be.be.s:byte(2)),
+			     'w@2=' .. ('%x'):format(be.be.s:byte(3)),
+			     'w@3=' .. ('%x'):format(be.be.s:byte(4)) })
+   local want = {}
+   for k, v in pairs(HDR) do want[k] = v end
+   want.model = 0x1111
+   lu.assertEquals(o:tolua(), want)
+   be:clear()
+   o.serial = 0x123456			-- bits 40..63: whole bytes, no read
+   lu.assertEquals(#be.log, 3)
+   for _, e in ipairs(be.log) do lu.assertStrContains(e, 'w@') end
+end
+
+function TestBitLayout:test_random_layouts()
+   math.randomseed(42)
+   for _ = 1, 50 do
+      local f, nb = {}, 0
+      for i = 1, math.random(1, 12) do
+	 local w = math.random(1, 64)
+	 f[#f + 1] = bits { name = 'f' .. i, width = w }
+	 nb = nb + w
+      end
+      local spec = region { name = 'r', endian = 'le', table.unpack(f) }
+      local t = {}
+      for i = 1, (nb + 7) // 8 do t[i] = string.char(math.random(0, 255)) end
+      local o, be = obj(spec, table.concat(t))
+      local function check()
+	 local pos = 0
+	 for _, b in ipairs(f) do
+	    lu.assertEquals(o[b.name], refbits(be.s, pos, b.nbits))
+	    pos = pos + b.nbits
+	 end
+      end
+      check()
+      for _, b in ipairs(f) do
+	 local before = o:tolua()
+	 local v = math.random(0, math.maxinteger) & ((1 << b.nbits) - 1)
+	 if b.nbits == 64 then v = math.random(0, 0xffffffff) << 32 | math.random(0, 0xffffffff) end
+	 o[b.name] = v
+	 before[b.name] = v
+	 lu.assertEquals(o:tolua(), before)
+	 check()
+      end
+   end
+end
+
+function TestBitLayout:test_packed_and_unaligned_str()
+   local spec = region {
+      name = 'r',
+      endian = 'le',
+      bits { name = 'p', width = 3 },
+      str { name = 't', 5, charbits = 7 },	-- bits 3..37
+   }
+   lu.assertEquals(spec.size, 5)
+   local o, be = obj(spec, zeros(5))
+   o.p = 5
+   o.t = 'Hi'
+   lu.assertEquals(o.t, 'Hi')
+   lu.assertEquals(o.p, 5)
+   lu.assertEquals(refbits(be.s, 3, 7), ('H'):byte())
+   lu.assertEquals(refbits(be.s, 10, 7), ('i'):byte())
+   lu.assertErrorMsgContains('at most 5 characters', function() o.t = 'abcdef' end)
+   lu.assertErrorMsgContains('does not fit 7 bits', function() o.t = '\200' end)
+   -- 8 bit characters at bit 4
+   local o2, be2 = obj(region { name = 'r', endian = 'le', bits { name = 'p', width = 4 },
+				str { name = 's', 2 } }, zeros(3))
+   o2.s = 'AB'
+   lu.assertEquals(be2.s, '\x10\x24\x04')
+   lu.assertEquals(o2.s, 'AB')
+end
+
+function TestBitLayout:test_switch_at_bit_offset()
+   local spec = region {
+      name = 'r',
+      endian = 'le',
+      bits { name = 'kind', width = 1 },
+      ms.switch {
+	 name = 'v',
+	 on = 'kind',
+	 [0] = region { name = 'a', bits { name = 'x', width = 3 } },
+	 [1] = region { name = 'b', bits { name = 'y', width = 5 } },
+      },
+      bits { name = 'z', width = 4 },	-- after the largest variant: bit 6
+   }
+   -- kind = 1, y = 22, z = 0xb
+   local o = obj(spec, string.pack('<I2', 1 | 22 << 1 | 0xb << 6))
+   lu.assertEquals(o.v.y, 22)
+   lu.assertEquals(o.z, 0xb)
+   lu.assertStrContains(tostring(o.v), '@0x0:1')
+   o.kind = 0
+   lu.assertEquals(o.v.x, 22 & 7)
+   lu.assertEquals(o:tolua(), { kind = 0, v = { x = 6 }, z = 0xb })
+end
+
+function TestBitLayout:test_expect_and_verify()
+   lu.assertNotNil(obj(hdr_spec(bits { name = 'k', width = 6, expect = 0 }), hdr_bytes() .. '\0'))
+   lu.assertErrorMsgContains('id.tid: expected 0x5b, got 0x5a', function()
+      local s = hdr_spec()
+      s.byname.tid.spec.expect, s._hasexpect, s.byname.tid.spec._hasexpect = 0x5b, true, true
+      ms.new(s, buf(hdr_bytes()))
+   end)
+end
+
+function TestBitLayout:test_round_trip_and_tlv_record()
+   local o = obj(hdr_spec(), hdr_bytes())
+   local o2, be2 = obj(hdr_spec(), zeros(10))
+   o2:fromlua(o:tolua())
+   lu.assertEquals(be2.s, hdr_bytes())
+   local t = obj(ms.tlv { name = 't', tag = 'u8', len = 'u8', size = 3,
+			  [1] = region { name = 'r', bits { name = 'a', width = 4 },
+					 bits { name = 'b', width = 4 } } }, '\1\1\x5a')
+   lu.assertEquals(t.r.a, 0xa)
+   lu.assertEquals(t.r.b, 0x5)
+end
+
+function TestBitLayout:test_precious_and_access()
+   local o = obj(region { name = 'r', endian = 'le', precious = true,
+			  bits { name = 'a', width = 4 }, bits { name = 'b', width = 12 } }, zeros(2))
+   lu.assertErrorMsgContains('read-modify-write of a precious or write-only field', function() o.a = 1 end)
+   lu.assertEquals(o:tolua(), {})		-- precious: not read, as registers
+   local be2 = logged('\x21\x00')
+   local o2 = ms.new(region { name = 'r', endian = 'le', bits { name = 'a', width = 8, access = 'ro' },
+			      bits { name = 'b', width = 8, access = 'wo' } }, be2)
+   lu.assertErrorMsgContains('r.a: read-only', function() o2.a = 1 end)
+   lu.assertErrorMsgContains('r.b: write-only', function() return o2.b end)
+   be2:clear()
+   o2.b = 3				-- whole byte: no read
+   lu.assertEquals(be2.log, { 'w@1=3' })
+   lu.assertEquals(o2.a, 0x21)
+end
+
+-- the example in README.md, "Bits outside a register"
+function TestBitLayout:test_readme_example()
+   local spec = region {
+      name = "id",
+      endian = "le",
+      bits { name = "manufacturer", width = 14 },
+      bits { name = "model", width = 15 },
+      bits { name = "version", width = 11 },
+      bits { name = "serial", width = 24 },
+   }
+   local be = logged("\x34\x12\x9e\x75\x24\xef\xcd\xab")
+   local o = ms.new(spec, be)
+   lu.assertEquals(o.model, 22136)
+   be:clear()
+   o.model = 0x1111
+   lu.assertEquals(#be.log, 5)		-- read-modify-write of bytes 1 to 3
+   lu.assertEquals({ be.log[1], be.log[2] }, { 'r@1', 'r@3' })
+   lu.assertEquals(ms.dumps(o), table.concat({
+      'id',
+      '  manufacturer                   = 0x1234',
+      '  model                          = 0x1111',
+      '  version                        = 0x123',
+      '  serial                         = 0xabcdef' }, '\n'))
+end
+
+function TestBitLayout:test_wo_partial_write_errors()
+   local o = obj(region { name = 'r', endian = 'le', access = 'wo',
+			  bits { name = 'a', width = 4 }, bits { name = 'b', width = 4 } }, zeros(1))
+   lu.assertErrorMsgContains('r.a: read-modify-write of a precious or write-only field',
+			     function() o.a = 1 end)
+end
+
+function TestBitLayout:test_precious_or_wo_must_not_share_bytes()
+   local msg = 'precious or write-only field must start and end on a byte boundary'
+   lu.assertErrorMsgContains('r.p: ' .. msg, function()
+      return region { name = 'r', region { name = 'p', precious = true, bits { name = 'a', width = 4 } },
+		      bits { name = 'b', width = 4 } }
+   end)
+   lu.assertErrorMsgContains('r.a: ' .. msg, function()
+      return region { name = 'r', bits { name = 'a', width = 3, access = 'wo' }, bits { name = 'b', width = 5 } }
+   end)
+   lu.assertErrorMsgContains('r.q: ' .. msg, function()		-- below a nested region
+      return region { name = 'r', bits { name = 'x', width = 4 },
+		      region { name = 'q', bits { name = 'w', width = 4, access = 'wo' } } }
+   end)
+   lu.assertErrorMsgContains('r.v: ' .. msg, function()		-- in a switch variant
+      return region { name = 'r', bits { name = 'k', width = 4 },
+		      ms.switch { name = 'v', on = 'k', [0] = bits { name = 'w', width = 4, access = 'wo' } } }
+   end)
+   -- whole bytes are fine
+   lu.assertNotNil(region { name = 'r', region { name = 'p', precious = true, bits { name = 'a', width = 8 } },
+			    bits { name = 'b', width = 4 } })
+end
+
+function TestBitLayout:test_one_byte_write_reads_once()
+   local be = logged('\xff')
+   local o = ms.new(region { name = 'r', endian = 'le', bits { name = 'a', width = 2 },
+			     bits { name = 'b', width = 4 }, bits { name = 'c', width = 2 } }, be)
+   o.b = 0
+   lu.assertEquals(be.log, { 'r@0', 'w@0=c3' })
+end
+
+function TestBitLayout:test_native_endian_follows_backend()
+   local spec = region { name = 'r', bits { name = 'a', width = 4 }, bits { name = 'b', width = 4 } }
+   local o = ms.new(spec, ms.buffer('\x21', 'le'))
+   lu.assertEquals({ o.a, o.b }, { 1, 2 })
+   local o2 = ms.new(spec, ms.buffer('\x21', 'be'))
+   lu.assertErrorMsgContains('r.a: bits outside a register with endian be: not implemented',
+			     function() return o2.a end)
+end
+
+function TestBitLayout:test_big_endian_not_supported()
+   local o = obj(region { name = 'r', endian = 'be', bits { name = 'a', width = 4 } }, zeros(1))
+   lu.assertErrorMsgContains('r.a: bits outside a register with endian be: not implemented', function() return o.a end)
+end
+
+function TestBitLayout:test_spec_errors()
+   local cases = {
+      { 'width and {lo, hi} exclude each other', function() return bits { name = 'a', 0, width = 3 } end },
+      { 'width is for bits outside a register', function() return u32 { name = 'r', bits { name = 'a', width = 3 } } end },
+      { 'precious and w1c are only for bits inside a register', function() return bits { name = 'a', width = 3, precious = true } end },
+      { 'width must be an integer 1..64', function() return bits { name = 'a', width = 65 } end },
+      { 'r.b: starts at 0x0:3, registers must start on a byte boundary', function()
+	 return region { name = 'r', bits { name = 'a', width = 3 }, u8 { name = 'b' } } end },
+      { 'r.s: starts at 0x0:3', function()
+	 return region { name = 'r', bits { name = 'a', width = 3 }, region { name = 's', u8 { name = 'b' } } } end },
+      { 'count needs a size of whole bytes, got 3 bits', function()
+	 return region { name = 's', count = 2, bits { name = 'a', width = 3 } } end },
+      { 'size 0x1 < content 0x1:1', function() return region { name = 'r', size = 1, bits { name = 'a', width = 9 } } end },
+      { 'charbits is only for str', function() return bytes { name = 'b', 2, charbits = 7 } end },
+      { 'records must have a size of whole bytes', function()
+	 return ms.tlv { name = 't', tag = 'u8', len = 'u8', size = 4, [1] = region { name = 'r', bits { name = 'a', width = 3 } } } end },
+   }
+   for _, c in ipairs(cases) do lu.assertErrorMsgContains(c[1], c[2]) end
+end
+
+function TestBitLayout:test_pp_fields_cstruct()
+   local spec = hdr_spec(region { name = 'tail', bits { name = 'x', width = 20 } },
+			 str { name = 'txt', 3, charbits = 7 })
+   local pp = ms.pps(spec)
+   lu.assertStrContains(pp, 'model                          0x0001:6 bits:15')
+   lu.assertStrContains(pp, 'tid                            0x0008:2 bits:8')
+   lu.assertStrContains(pp, 'tail                           0x0009:2 {20 bits}')
+   lu.assertStrContains(pp, 'txt                            0x000b:6 str[3]   charbits=7')
+   local o = obj(spec, zeros(spec.size))
+   local f = {}
+   for k, a in pairs(o) do f[k] = a end
+   lu.assertEquals({ f.model.off, f.model.bit, f.model.width }, { 1, 6, 15 })
+   lu.assertEquals({ f.serial.off, f.serial.bit }, { 5, nil })
+   lu.assertErrorMsgContains('cstruct: bits outside a register or charbits in id: not implemented', function() ms.cstruct(spec) end)
 end
 
 os.exit(lu.LuaUnit.run())
