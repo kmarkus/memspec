@@ -768,6 +768,9 @@ end
 function TestFile:test_read_only()
    local name = tmpfile('\7\0')
    os.execute('chmod 444 ' .. name)
+   local w = io.open(name, 'r+')	-- root ignores the mode, e.g. in ci
+   if w then w:close(); os.remove(name) end
+   lu.skipIf(w ~= nil, 'file still writable (root?)')
    local be = ms.file(name, 'le')
    local o = ms.new(u16 { name = 'v' }, be)
    lu.assertEquals(o(), 7)
