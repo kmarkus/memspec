@@ -1,0 +1,12 @@
+test:
+  image: debian:trixie-slim
+  parallel:
+    matrix:
+      - LUA: ["lua5.3", "lua5.4"]
+  before_script:
+    # gcc: the cstruct tests compile the generated structs
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends $LUA lua-unit gcc libc6-dev
+  script:
+    - $LUA test/test.lua
+    - cd examples && for f in *.lua; do $LUA "$f" > /dev/null || exit 1; done
