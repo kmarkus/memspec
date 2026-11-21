@@ -16,7 +16,7 @@ CPU registers or EEPROM contents, and to read and write them:
   implicitly, `expect` anchors catch a wrong base address
 - **conversion** of the whole tree to and from Lua tables, filtered by access
 - **output** as a value dump, structure tree or C struct
-- **backends** for `/dev/mem` via [lua-devmem](../devmem) and string buffers
+- **backends** for `/dev/mem` via [lua-devmem](https://gitlab.com/kmarkus/lua-devmem) and string buffers
 
 **Table of Contents**
 
