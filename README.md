@@ -252,8 +252,10 @@ u32 {
 }
 ```
 
-Bits are numbered from the least significant bit. Bitfields must not overlap,
-bits not covered by any field are preserved on writes.
+Bits are numbered from the least significant bit of the register, whatever its
+`endian`. RFC diagrams number from the most significant bit: convert the
+numbers or use [bits outside a register](#bits-outside-a-register). Bitfields
+must not overlap, bits not covered by any field are preserved on writes.
 
 ### Bits outside a register
 
@@ -291,6 +293,30 @@ id
   serial                         = 0xabcdef
 ```
 
+With `endian = "be"`, fields are listed as in a protocol header diagram, e.g.
+the start of an IPv4 header:
+
+```lua
+local ip = region {
+   name = "ip",
+   endian = "be",
+   bits { name = "version", width = 4 },
+   bits { name = "ihl", width = 4 },
+   bits { name = "dscp", width = 6 },
+   bits { name = "ecn", width = 2 },
+   ms.u16 { name = "len" },
+   ms.u16 { name = "id" },
+   bits { name = "flags", width = 3 },
+   bits { name = "frag", width = 13 },
+}
+```
+
+```lua
+> o = ms.new(ip, ms.buffer("\x45\xb9\x00\x54\x12\x34\x41\x23"))
+> o.version, o.ihl, o.len, o.flags, o.frag
+4	5	84	2	291
+```
+
 - `width`: 1 to 64 bits, read as an unsigned integer
 - `enum`, `decode`, `encode`, `expect`, `access`, `reserved` and `doc` work as
   for other fields
@@ -298,20 +324,26 @@ id
   continues the bit layout; e.g. a `switch` on a 1 bit field selects bit fields
 - a gap is a field too: `bits { name = "pad", width = 3, reserved = true }`
 - `pp` shows bit positions as `0x0001:6` (byte 1, bit 6), `pairs(o)` gives
-  `off`, `bit` and `width`
+  `off`, `bit` and `width`; bits count in the order given by `endian`
 
-> **Note**: Registers (`u8` ... `f64`) and `tlv` must start on a byte boundary.
-> After bit fields that end within a byte, add a padding field. This also
-> applies to a region or `switch` that contains a register.
+> **Note**: Registers (`u8` ... `f64`) and `tlv` must start on a byte boundary,
+> also inside a region or `switch`. If the format has padding there, add it as
+> a field. For a value that starts within a byte, use `bits` with a `width`,
+> e.g. 16 instead of `u16`.
 
 > **Note**: `at`, `size` and `stride` are always in bytes, also among bit
 > fields. `count` needs a node of whole bytes.
 
-> **Note**: The bit order follows [`endian`](#endian). With `le`, the first
-> field starts at bit 0, the least significant bit, of the first byte and
-> continues into the following bytes, like the bits of one little-endian
-> integer. `native` is the byte order of the backend. `be` is not implemented
-> yet: access fails with "not implemented".
+> **Note**: The bit order follows the [`endian`](#endian) of the region. With
+> `le`, bit 0 is the least significant bit of the first byte and fields
+> continue into the following bytes like the bits of one little-endian integer.
+> With `be`, bit 0 is the most significant bit of the first byte and fields
+> continue MSB first. Always give `le` or `be`: the default `native` follows
+> the backend, so the same spec reads other values on another backend.
+
+> **Note**: `le` and `be` fields cannot share a byte, `ms.new` fails if they do
+> (also with `verify = false`). Use one `endian` or add padding up to the byte
+> boundary.
 
 > **Note**: Bit fields are read and written byte by byte. A write reads the
 > bytes it shares with other fields first. So a `precious` or `wo` field, or a
@@ -587,8 +619,10 @@ region {
 }
 ```
 
-Strings are never swapped. For [bits outside a
-register](#bits-outside-a-register), `endian` is the bit order.
+The bytes of a string are never swapped. For [bits outside a
+register](#bits-outside-a-register), and for strings that start within a byte
+or use `charbits`, `endian` is the bit order. `bits`, `str` and `bytes` have no
+`endian` of their own, set it on the enclosing region.
 
 ### `expect`
 
@@ -742,8 +776,9 @@ st:close()                  -- closes the wrapped backend
 - not for registers with side effects: repeated writes collapse into one
 
 A custom backend is a table with `read(self, off, width)`, `write(self, off,
-width, value)` and optionally `endian` (default: host), `readonly` and `gen`
-(a change drops the cached values of non-volatile registers).
+width, value)` and optionally `endian` (`le` or `be`, default: host),
+`readonly` and `gen` (a change drops the cached values of non-volatile
+registers).
 
 ## Functions
 

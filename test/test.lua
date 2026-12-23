@@ -2184,9 +2184,16 @@ local function hdr_bytes()
    return string.pack('<i8<I2', v, h.sel | h.tid << 2)
 end
 
--- reference: bit i is bit i % 8 of byte i // 8
-local function refbits(s, pos, n)
+-- reference: bit i is bit i % 8 of byte i // 8, counted from the lsb and
+-- lsb first (le) or from the msb and msb first (be)
+local function refbits(s, pos, n, endian)
    local v = 0
+   if endian == 'be' then
+      for b = pos, pos + n - 1 do
+	 v = v << 1 | (s:byte(b // 8 + 1) >> (7 - b % 8)) & 1
+      end
+      return v
+   end
    for i = 0, n - 1 do
       local b = pos + i
       v = v | (((s:byte(b // 8 + 1) >> (b % 8)) & 1) << i)
@@ -2220,21 +2227,22 @@ end
 
 function TestBitLayout:test_random_layouts()
    math.randomseed(42)
-   for _ = 1, 50 do
+   for n = 1, 100 do
+      local endian = n % 2 == 0 and 'le' or 'be'
       local f, nb = {}, 0
       for i = 1, math.random(1, 12) do
 	 local w = math.random(1, 64)
 	 f[#f + 1] = bits { name = 'f' .. i, width = w }
 	 nb = nb + w
       end
-      local spec = region { name = 'r', endian = 'le', table.unpack(f) }
+      local spec = region { name = 'r', endian = endian, table.unpack(f) }
       local t = {}
       for i = 1, (nb + 7) // 8 do t[i] = string.char(math.random(0, 255)) end
       local o, be = obj(spec, table.concat(t))
       local function check()
 	 local pos = 0
 	 for _, b in ipairs(f) do
-	    lu.assertEquals(o[b.name], refbits(be.s, pos, b.nbits))
+	    lu.assertEquals(o[b.name], refbits(be.s, pos, b.nbits, endian))
 	    pos = pos + b.nbits
 	 end
       end
@@ -2403,13 +2411,128 @@ function TestBitLayout:test_native_endian_follows_backend()
    local o = ms.new(spec, ms.buffer('\x21', 'le'))
    lu.assertEquals({ o.a, o.b }, { 1, 2 })
    local o2 = ms.new(spec, ms.buffer('\x21', 'be'))
-   lu.assertErrorMsgContains('r.a: bits outside a register with endian be: not implemented',
-			     function() return o2.a end)
+   lu.assertEquals({ o2.a, o2.b }, { 2, 1 })
 end
 
-function TestBitLayout:test_big_endian_not_supported()
-   local o = obj(region { name = 'r', endian = 'be', bits { name = 'a', width = 4 } }, zeros(1))
-   lu.assertErrorMsgContains('r.a: bits outside a register with endian be: not implemented', function() return o.a end)
+function TestBitLayout:test_big_endian()
+   -- start of an IPv4 header
+   local spec = region {
+      name = 'ip',
+      endian = 'be',
+      bits { name = 'version', width = 4 },
+      bits { name = 'ihl', width = 4 },
+      bits { name = 'dscp', width = 6 },
+      bits { name = 'ecn', width = 2 },
+      u16 { name = 'len' },
+      u16 { name = 'id' },
+      bits { name = 'flags', width = 3 },
+      bits { name = 'frag', width = 13 },
+   }
+   local want = { version = 4, ihl = 5, dscp = 0x2e, ecn = 1, len = 0x54, id = 0x1234,
+		  flags = 2, frag = 0x123 }
+   local img = '\x45\xb9\x00\x54\x12\x34\x41\x23'
+   local o = obj(spec, img)
+   lu.assertEquals(o:tolua(), want)
+   local o2, be2 = obj(spec, zeros(8))
+   o2:fromlua(want)
+   lu.assertEquals(be2.s, img)
+   -- staged and diff
+   local be = buf(img)
+   local st = ms.staged(be)
+   local os = ms.new(spec, st)
+   local before = os:tolua()
+   os.frag = 0x1abc
+   lu.assertEquals(os.frag, 0x1abc)
+   lu.assertEquals(be.s, img)
+   lu.assertEquals(ms.diff(before, os:tolua()), { { path = 'frag', old = 0x123, new = 0x1abc } })
+   st:commit()
+   lu.assertEquals(be.s, '\x45\xb9\x00\x54\x12\x34\x5a\xbc')
+end
+
+function TestBitLayout:test_big_endian_write_keeps_neighbours()
+   local be = logged('\xff\xff\xff')
+   local o = ms.new(region { name = 'r', endian = 'be', bits { name = 'a', width = 3 },
+			     bits { name = 'b', width = 15 }, bits { name = 'c', width = 6 } }, be)
+   o.b = 0
+   lu.assertEquals(be.log, { 'r@0', 'r@2', 'w@0=e0', 'w@1=0', 'w@2=3f' })
+end
+
+function TestBitLayout:test_big_endian_str()
+   local spec = region {
+      name = 'r',
+      endian = 'be',
+      bits { name = 'p', width = 3 },
+      str { name = 't', 5, charbits = 7 },	-- bits 3..37
+      bits { name = 'q', width = 2 },
+   }
+   local o, be = obj(spec, zeros(5))
+   o.p, o.t, o.q = 5, 'Hi', 3
+   lu.assertEquals(o:tolua(), { p = 5, t = 'Hi', q = 3 })
+   lu.assertEquals(refbits(be.s, 3, 7, 'be'), ('H'):byte())
+   lu.assertEquals(refbits(be.s, 10, 7, 'be'), ('i'):byte())
+   -- 8 bit characters at bit 4
+   local o2, be2 = obj(region { name = 'r', endian = 'be', bits { name = 'p', width = 4 },
+				bytes { name = 's', 2 } }, zeros(3))
+   o2.s = 'AB'
+   lu.assertEquals(be2.s, '\x04\x14\x20')
+   lu.assertEquals(o2.s, 'AB')
+end
+
+function TestBitLayout:test_mixed_endian_must_not_share_bytes()
+   local function sub(e, w, n) return region { name = n or 's', endian = e, bits { name = 'b', width = w } } end
+   local function r(e, ...) return region { name = 'r', endian = e, ... } end
+   local function sw(t) t.name, t.on = 'v', 'a'; return ms.switch(t) end
+   local function new(spec, e) return ms.new(spec, ms.buffer(zeros(8), e or 'le')) end
+   local a, c = bits { name = 'a', width = 4 }, bits { name = 'c', width = 4 }
+   local function bad(path, spec, e)
+      lu.assertErrorMsgContains(path .. ': endian', function() new(spec, e) end)
+   end
+   lu.assertErrorMsgContains('test.lua:', function() new(r('le', a, sub('be', 4))) end)
+   lu.assertErrorMsgContains('r.s.b: endian be, shares byte 0x0 with r.a of endian le',
+			     function() new(r('le', a, sub('be', 4))) end)
+   bad('r.a', r('le', sub('be', 4), a))
+   bad('r.s.b', r('be', a, sub('le', 4)))
+   -- native is the order of the backend, not of the parent
+   bad('r.s.b', r(nil, a, sub('be', 4)))
+   new(r(nil, a, sub('be', 4)), 'be')
+   bad('r.s.b', r('le', a, sub('native', 4)), 'be')
+   new(r('le', a, sub('native', 4)))
+   -- below other regions
+   bad('r.n.s.b', r('le', a, region { name = 'n', sub('be', 8), c }))
+   bad('r.n.s.b', r('le', region { name = 'n', endian = 'be', a, sub('le', 4) }))
+   new(r('le', region { name = 'n', endian = 'be', a, sub('be', 4) }))
+   -- switch variants: against the fields around them, not each other
+   bad('r.v.b', r('le', a, sw { [0] = sub('be', 8) }))
+   bad('r.v.b', r('le', a, sw { default = sub('be', 4) }))
+   for _, w in ipairs({ 4, 12 }) do	-- same byte, longer variant
+      for i = 0, 1 do			-- in either order
+	 bad('r.c', r('le', bits { name = 'a', width = 8 },
+		      sw { [i] = sub('le', 4, 'x'), [1 - i] = sub('be', w, 'y') }, c))
+      end
+   end
+   new(r('le', bits { name = 'a', width = 8 }, sw { [0] = sub('le', 8, 'x'), [1] = sub('be', 4, 'y') }, c))
+   -- tlv records
+   bad('r.t.rec.s.b', r('le', ms.tlv { name = 't', tag = 'u8', len = 'u8', size = 4,
+				       [1] = region { name = 'rec', a, sub('be', 4) } }))
+   -- array elements that start within a byte
+   local function arr(n) return region { name = 'l', count = n, sub('le', 4, 'x'), sub('be', 4, 'y') } end
+   bad('r.l.x.b', r('le', a, arr(2)))
+   new(r('le', a, arr(1)))
+   bad('r.l.y.b', r('le', arr(1)))
+   bad('r.c', r('le', sub('be', 4), region { name = 'l', count = 3, sub('be', 8, 'x') }, c))
+   -- no shared byte
+   local o = ms.new(r('le', sub('be', 8), a, c), ms.buffer('\x12\x34'))
+   lu.assertEquals(o:tolua(), { s = { b = 0x12 }, a = 4, c = 3 })
+   o = ms.new(r('be', sub('le', 4, 'x'), sub('le', 4, 'y'), sub('le', 12, 'z')), ms.buffer('\x21\x34\x02'))
+   lu.assertEquals(o:tolua(), { x = { b = 1 }, y = { b = 2 }, z = { b = 0x234 } })
+   new(r('le', region { name = 's', size = 1, endian = 'be', a }, c))
+end
+
+function TestBitLayout:test_backend_endian_checked()
+   local be = buf(zeros(2))
+   be.endian = 'BE'
+   lu.assertErrorMsgContains('backend: endian must be le or be', function()
+      ms.new(region { name = 'r', bits { name = 'a', width = 4 } }, be) end)
 end
 
 function TestBitLayout:test_spec_errors()

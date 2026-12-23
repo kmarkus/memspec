@@ -709,28 +709,36 @@ end
 
 --
 -- bit layout: fields outside registers, read and written byte by byte;
--- bit 0 is the lsb of the first byte (endian le)
+-- bit 0 is the lsb of the first byte (le) or its msb (be), a field
+-- continues lsb first (le) or msb first (be) into the next bytes
 --
 
+-- part of a field of nbits at bit pos that lies in one byte, from bit got
+-- of the field on: number of bits, their shift in the byte and in the value
+local function chunk(pos, nbits, got, msb)
+   local b = (pos + got) % 8
+   local n = math.min(8 - b, nbits - got)
+   if msb then return n, 8 - b - n, nbits - got - n end
+   return n, b, got
+end
+
 -- nbits (<= 64) at bit pos of byte list t
-local function getbits(t, pos, nbits)
+local function getbits(t, pos, nbits, msb)
    local v, got = 0, 0
    while got < nbits do
-      local p = pos + got
-      local n = math.min(8 - p % 8, nbits - got)
-      v = v | (((t[p // 8 + 1] >> (p % 8)) & mask(n)) << got)
+      local n, bs, vs = chunk(pos, nbits, got, msb)
+      v = v | (((t[(pos + got) // 8 + 1] >> bs) & mask(n)) << vs)
       got = got + n
    end
    return v
 end
 
-local function setbits(t, pos, nbits, v)
+local function setbits(t, pos, nbits, v, msb)
    local got = 0
    while got < nbits do
-      local p = pos + got
-      local n = math.min(8 - p % 8, nbits - got)
-      local i, m = p // 8 + 1, mask(n) << (p % 8)
-      t[i] = (t[i] & ~m) | (((v >> got) << (p % 8)) & m)
+      local n, bs, vs = chunk(pos, nbits, got, msb)
+      local i, m = (pos + got) // 8 + 1, mask(n) << bs
+      t[i] = (t[i] & ~m) | (((v >> vs) << bs) & m)
       got = got + n
    end
 end
@@ -745,22 +753,23 @@ local function leaf_bits(spec)
    return spec._kind == 'bits' and spec.nbits or spec.len * spec.cb
 end
 
--- skipped: endian be (bit 0 = msb), add when a format needs it
-local function check_le(ctx, env, path)
-   if (env.endian == 'native' and ctx.endian or env.endian) ~= 'le' then
-      error(path .. ": bits outside a register with endian be: not implemented", 0)
-   end
+-- resolve endian attribute e: le or be, nil inherits parent
+local function order(ctx, e, parent)
+   if e == 'native' then return ctx.endian end
+   return e or parent
 end
 
 local function read_leaf(ctx, spec, off, bit, env, path)
    if not bitwise(spec, bit) then return read_unit(ctx, spec, off, env, path) end
    if env.access == 'wo' then error(path .. ": write-only", 0) end
-   check_le(ctx, env, path)
+   local msb = order(ctx, env.endian) == 'be'
    local t = {}
    for i = 1, (bit + leaf_bits(spec) + 7) // 8 do t[i] = ctx.be:read(off + i - 1, 1) & 0xff end
-   if spec._kind == 'bits' then return getbits(t, bit, spec.nbits) end
+   if spec._kind == 'bits' then return getbits(t, bit, spec.nbits, msb) end
    local c = {}
-   for i = 0, spec.len - 1 do c[i + 1] = string.char(getbits(t, bit + i * spec.cb, spec.cb)) end
+   for i = 0, spec.len - 1 do
+      c[i + 1] = string.char(getbits(t, bit + i * spec.cb, spec.cb, msb))
+   end
    return table.concat(c)
 end
 
@@ -768,7 +777,7 @@ end
 local function write_leaf(ctx, spec, off, bit, env, path, raw)
    if not bitwise(spec, bit) then return write_unit(ctx, spec, off, env, path, raw) end
    if env.access == 'ro' then error(path .. ": read-only", 0) end
-   check_le(ctx, env, path)
+   local msb = order(ctx, env.endian) == 'be'
    local nb = leaf_bits(spec)
    local n = (bit + nb + 7) // 8
    local t = {}
@@ -780,13 +789,62 @@ local function write_leaf(ctx, spec, off, bit, env, path, raw)
    if head then t[1] = ctx.be:read(off, 1) & 0xff end
    if tail and (n > 1 or not head) then t[n] = ctx.be:read(off + n - 1, 1) & 0xff end
    if spec._kind == 'bits' then
-      setbits(t, bit, nb, raw)
+      setbits(t, bit, nb, raw, msb)
    else
-      for i = 0, spec.len - 1 do setbits(t, bit + i * spec.cb, spec.cb, raw:byte(i + 1)) end
+      for i = 0, spec.len - 1 do
+	 setbits(t, bit + i * spec.cb, spec.cb, raw:byte(i + 1), msb)
+      end
    end
    for i = 1, n do ctx.be:write(off + i - 1, 1, t[i]) end
    sync(ctx)
    uncache(ctx, off, n)
+end
+
+-- le and be fields sharing a byte would overlap: find them. Checked in
+-- ms.new, native is only known there. bit: position of spec, open: the byte
+-- the fields before it ended in, { byte =, le = path, be = path } or nil;
+-- returns open for the fields after it
+local function check_order(ctx, spec, endian, bit, path, open)
+   if spec._kind == 'unit' or spec._kind == 'bits' then
+      local other = endian == 'le' and 'be' or 'le'
+      if open and open.byte == bit // 8 and open[other] then
+	 error(fmt("%s: endian %s, shares byte 0x%x with %s of endian %s",
+		   path, endian, bit // 8, open[other], other), 0)
+      end
+      local last = bit + spec.bspan
+      return last % 8 ~= 0 and { byte = last // 8, [endian] = path } or nil
+   end
+   endian = order(ctx, spec.endian, endian)
+   if spec._kind == 'tlv' then		-- records are whole bytes
+      for _, c in pairs(spec.cases) do check_order(ctx, c, endian, 0, path .. '.' .. c.name) end
+      return nil
+   end
+   if spec._kind == 'switch' then	-- variants overlay each other
+      local out
+      local function variant(c)
+	 local o = check_order(ctx, c, endian, bit, path, open)
+	 if o and out and o.byte == out.byte then
+	    out.le, out.be = out.le or o.le, out.be or o.be
+	 elseif o and (not out or o.byte > out.byte) then
+	    out = { byte = o.byte, le = o.le, be = o.be }
+	 end
+      end
+      for _, c in pairs(spec.cases) do variant(c) end
+      if spec.default then variant(spec.default) end
+      return out
+   end
+   -- elements share bytes only if they start within one, then each
+   -- neighbor pair is like the first
+   local n, idx = spec.count or 1, { 0 }
+   if bit % 8 ~= 0 and n > 1 then idx[2] = 1 end
+   if bit % 8 ~= 0 and n > 2 then idx[3] = n - 1 end
+   for _, i in ipairs(idx) do
+      for _, e in ipairs(spec.fields) do
+	 open = check_order(ctx, e.spec, endian, bit + i * (spec.stride or 0) * 8 + e.boff,
+			    path .. '.' .. e.spec.name, open)
+      end
+   end
+   return open
 end
 
 --
@@ -1907,6 +1965,9 @@ function M.new(spec, be, base, opts)
       error("tlv with a runtime size needs an enclosing region", 2)
    end
    if type(be) ~= 'table' or not be.read then error("expected a backend", 2) end
+   if be.endian ~= nil and be.endian ~= 'le' and be.endian ~= 'be' then
+      error("backend: endian must be le or be", 2)
+   end
    if base ~= nil and not is_off(base) then
       error("base must be a non-negative integer", 2)
    end
@@ -1918,6 +1979,8 @@ function M.new(spec, be, base, opts)
    end
    local ctx = { be = be, endian = be.endian or HOST, cache = {}, shadow = {},
 		 gen = be.gen }
+   local fits, err = pcall(check_order, ctx, spec, ctx.endian, 0, spec.name)
+   if not fits then error(err, 2) end
    local o = newobj(ctx, spec, base or 0, merge(DEFAULT_ENV, spec), spec.name,
 		    spec.count ~= nil)
    if spec._kind == 'tlv' then priv[o].limit = spec.size end
