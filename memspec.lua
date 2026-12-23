@@ -691,9 +691,9 @@ end
 local function write_unit(ctx, spec, off, env, path, raw)
    if env.access == 'ro' then error(path .. ": read-only", 0) end
    if spec.type == 'str' or spec.type == 'bytes' then
-      for i = 1, #raw do ctx.be:write(off + i - 1, 1, raw:byte(i)) end
       sync(ctx)
-      uncache(ctx, off, #raw)
+      uncache(ctx, off, #raw)	-- first: a write may fail half way
+      for i = 1, #raw do ctx.be:write(off + i - 1, 1, raw:byte(i)) end
       return
    end
    local v = raw
@@ -795,9 +795,9 @@ local function write_leaf(ctx, spec, off, bit, env, path, raw)
 	 setbits(t, bit + i * spec.cb, spec.cb, raw:byte(i + 1), msb)
       end
    end
-   for i = 1, n do ctx.be:write(off + i - 1, 1, t[i]) end
    sync(ctx)
-   uncache(ctx, off, n)
+   uncache(ctx, off, n)		-- first: a write may fail half way
+   for i = 1, n do ctx.be:write(off + i - 1, 1, t[i]) end
 end
 
 -- le and be fields sharing a byte would overlap: find them. Checked in

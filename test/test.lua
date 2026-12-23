@@ -2528,6 +2528,26 @@ function TestBitLayout:test_mixed_endian_must_not_share_bytes()
    new(r('le', region { name = 's', size = 1, endian = 'be', a }, c))
 end
 
+function TestBitLayout:test_failed_write_drops_cache()
+   for _, c in ipairs({ { bits { name = 'b', width = 16 }, 0x1234 }, { bytes { name = 'b', 2 }, '\x34\x12' } }) do
+      local be = logged(zeros(3))
+      local o = ms.new(region { name = 'r', endian = 'le', volatile = false,
+				u8 { name = 'k', volatile = true },
+				ms.switch { name = 'v', on = 'k', [0] = u16 { name = 'a' }, [1] = c[1] } }, be)
+      lu.assertEquals(o.v, 0)			-- cached
+      o.k = 1
+      local write = be.write
+      function be:write(off, w, v)
+	 if off == 2 then error('bus error', 0) end
+	 return write(self, off, w, v)
+      end
+      lu.assertErrorMsgContains('bus error', function() o.v = c[2] end)
+      be.write = write
+      o.k = 0
+      lu.assertEquals(o.v, 0x34)
+   end
+end
+
 function TestBitLayout:test_backend_endian_checked()
    local be = buf(zeros(2))
    be.endian = 'BE'
