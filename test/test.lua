@@ -2548,6 +2548,20 @@ function TestBitLayout:test_failed_write_drops_cache()
    end
 end
 
+function TestBitLayout:test_nested_switch()
+   local function inner() return ms.switch { name = 'w', on = 'k2', [5] = u8 { name = 'x' } } end
+   local msg = 'test.lua:%d+: v.w: a switch cannot be a variant, put it in a region'
+   for _, k in ipairs({ 0, 'default' }) do
+      local ok, err = pcall(function() local _ = ms.switch { name = 'v', on = 'k', [k] = inner() } end)
+      lu.assertFalse(ok)
+      lu.assertStrMatches(err, '.*' .. msg)
+   end
+   local o = obj(region { name = 'r', u8 { name = 'k' },
+			  ms.switch { name = 'v', on = 'k',
+				      [0] = region { name = 'i', u8 { name = 'k2' }, inner() } } }, '\0\5\9')
+   lu.assertEquals(o:tolua(), { k = 0, v = { k2 = 5, w = 9 } })
+end
+
 function TestBitLayout:test_backend_endian_checked()
    local be = buf(zeros(2))
    be.endian = 'BE'

@@ -493,6 +493,9 @@ function M.switch(t)
       end
       if names[v.name] then error(fmt("%s: duplicate variant name '%s'", name, v.name), 3) end
       if v._varlen or v._dyn then error(fmt("%s.%s: variant without fixed size", name, v.name), 3) end
+      if v._kind == 'switch' then
+	 error(fmt("%s.%s: a switch cannot be a variant, put it in a region", name, v.name), 3)
+      end
       names[v.name] = true
       size = math.max(size, v.bspan)
       if v._align then n._align = true end

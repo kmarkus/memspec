@@ -429,6 +429,7 @@ SN-42
 - keys are the field's decoded values: integers, `enum` names, strings
 - a `switch` takes the size of its largest variant, like a union, so later
   fields keep fixed offsets; `size` can make it larger
+- a variant cannot be a `switch` itself, only a region that contains one
 - `switch` is not allowed in tlv records
 - a value without a variant and without `default` is an error on access, a
   mismatch for `ms.new` and `verify`, and `<no variant for version=0x3>` in
